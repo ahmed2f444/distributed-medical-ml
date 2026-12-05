@@ -1,0 +1,50 @@
+{
+  "run_id": "20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1",
+  "timestamp_utc": "2026-11-25T17:23:55.143526+00:00",
+  "image_name": "mri_09_no_tumor_TCGA_CS_6669_20020102_1.png",
+  "source_type": "uploaded",
+  "ground_truth_label": "",
+  "consensus_classification": "Single-Node Only (No Tumor Detected)",
+  "classification_agreement": null,
+  "mask_dice_between_nodes": null,
+  "pixel_match_pct": null,
+  "export_dir": "C:\\Users\\ahmed\\OneDrive\\Documents\\dev-projects vs code\\distributed system project\\distributed-medical-ml\\test exports\\20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1",
+  "nodes": {
+    "node0": {
+      "status": "ok",
+      "node_name": "Ubuntu-DDP-Node0",
+      "node_role": "Node 0 (Master)",
+      "hostname": "node0",
+      "image_name": "input_scan.png",
+      "image_size": 128,
+      "checkpoint_path": "checkpoints/best_medical_unet.pt",
+      "checkpoint_epoch": 2,
+      "checkpoint_val_dice": 0.3884,
+      "classification": "No Tumor Detected",
+      "tumor_detected": false,
+      "confidence_pct": 91.8,
+      "max_tumor_prob": 0.082,
+      "mean_tumor_prob_in_mask": 0.0,
+      "tumor_pixels": 0,
+      "total_pixels": 16384,
+      "tumor_area_pct": 0.0,
+      "prob_threshold": 0.5,
+      "min_tumor_pixels": 15,
+      "inference_time_ms": 224.99,
+      "total_time_ms": 674.35,
+      "timestamp_utc": "2026-11-25T17:22:29.432455+00:00",
+      "host": "192.168.56.101",
+      "vm_name": "Ubuntu-DDP-Node0"
+    },
+    "node1": {
+      "status": "error",
+      "node_name": "Ubuntu-DDP-Node1",
+      "node_role": "Node 1 (Worker)",
+      "host": "192.168.56.102",
+      "vm_name": "Ubuntu-DDP-Node1",
+      "image_name": "input_scan.png",
+      "error": "Command '['ssh.exe', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', 'ahmed@192.168.56.102', \"cd ~/distributed-medical-ml && OMP_NUM_THREADS=1 ~/ml_env/bin/python -m scripts.classify_scan --image 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/input_scan.png' --checkpoint checkpoints/best_medical_unet.pt --node-name 'Ubuntu-DDP-Node1' --node-role 'Node 1 (Worker)' --prob-threshold 0.5 --min-tumor-pixels 15 --output-json 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_result.json' --output-overlay 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_overlay.png' --output-mask 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_mask.png'\"]' timed out after 90 seconds",
+      "timestamp_utc": "2026-11-25T17:23:52.442807+00:00"
+    }
+  }
+}

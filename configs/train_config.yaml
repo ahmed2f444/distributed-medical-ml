@@ -1,0 +1,46 @@
+# Distributed Medical Image Processing Configuration
+# Matches the 4-layer software stack: Oracle VM -> Gloo -> PyTorch DDP -> Medical Vision
+
+project:
+  name: distributed-medical-ml
+  seed: 42
+
+data:
+  root_dir: data/lgg-mri-segmentation
+  # 1 = FLAIR channel only (matches MedicalUNet(in_channels=1)); 3 = all RGB/multimodal channels
+  in_channels: 1
+  # Resize target for CPU-friendly VM training (128 fast CPU benchmark, 256 full resolution)
+  image_size: 128
+  val_split: 0.2
+  # Set >0 (e.g. 200) for rapid smoke tests; null uses the full dataset
+  max_samples: null
+  # Stage 01 preprocessing options
+  apply_denoise: true
+  augment_train: true
+
+model:
+  name: MedicalUNet
+  in_channels: 1
+  out_classes: 2
+  # Base encoder channels (16 is lightweight for CPU VMs; 32 matches standard U-Net)
+  base_features: 16
+
+training:
+  epochs: 20
+  batch_size: 8
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  dice_weight: 0.5
+  ce_weight: 0.5
+  # Keep 0 for Gloo DDP so DataLoader does not fork Gloo's TCP sockets on Linux
+  num_workers: 0
+  checkpoint_dir: checkpoints
+  results_dir: results
+
+distributed:
+  backend: gloo
+  master_addr: "192.168.56.101"
+  master_port: "29500"
+  socket_ifname: "enp0s8"
+  # Keep 1-2 per VM under VirtualBox NEM to leave CPU headroom for gloo_tcp_loop
+  omp_num_threads: 1

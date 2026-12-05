@@ -1,0 +1,10 @@
+{
+  "status": "error",
+  "node_name": "Ubuntu-DDP-Node1",
+  "node_role": "Node 1 (Worker)",
+  "host": "192.168.56.102",
+  "vm_name": "Ubuntu-DDP-Node1",
+  "image_name": "input_scan.png",
+  "error": "Command '['ssh.exe', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', 'ahmed@192.168.56.102', \"cd ~/distributed-medical-ml && OMP_NUM_THREADS=1 ~/ml_env/bin/python -m scripts.classify_scan --image 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/input_scan.png' --checkpoint checkpoints/best_medical_unet.pt --node-name 'Ubuntu-DDP-Node1' --node-role 'Node 1 (Worker)' --prob-threshold 0.5 --min-tumor-pixels 15 --output-json 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_result.json' --output-overlay 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_overlay.png' --output-mask 'tmp_inference/20261125_192220_868_mri_09_no_tumor_TCGA_CS_6669_20020102_1/node1_mask.png'\"]' timed out after 90 seconds",
+  "timestamp_utc": "2026-11-25T17:23:52.442807+00:00"
+}

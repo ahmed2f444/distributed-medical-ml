@@ -1,0 +1,245 @@
+"""Unit tests for dataset discovery, patient splitting, preprocessing, and model/loss."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import pytest
+
+from src.preprocessing import (
+    discover_mri_pairs,
+    preprocess_scan_and_mask,
+    preprocess_single_scan,
+    split_by_patient,
+)
+
+
+DATASET_ROOT = Path(__file__).resolve().parents[1] / "data" / "lgg-mri-segmentation"
+
+
+@pytest.mark.skipif(not DATASET_ROOT.exists(), reason="Dataset directory not downloaded.")
+def test_discover_and_patient_split_no_leakage() -> None:
+    pairs = discover_mri_pairs(DATASET_ROOT)
+    assert len(pairs) == 3929
+
+    train_pairs, val_pairs = split_by_patient(pairs, val_split=0.2, seed=42)
+    assert len(train_pairs) > 0
+    assert len(val_pairs) > 0
+    assert len(train_pairs) + len(val_pairs) == 3929
+
+    train_patients = {p.patient_id for p in train_pairs}
+    val_patients = {p.patient_id for p in val_pairs}
+    assert len(train_patients) + len(val_patients) == 110
+    assert train_patients.isdisjoint(val_patients)
+
+
+@pytest.mark.skipif(not DATASET_ROOT.exists(), reason="Dataset directory not downloaded.")
+def test_preprocess_scan_and_mask_shapes_and_normalization() -> None:
+    pairs = discover_mri_pairs(DATASET_ROOT)
+    sample = pairs[0]
+    scan_chw, mask_hw = preprocess_scan_and_mask(
+        scan_path=sample.scan_path,
+        mask_path=sample.mask_path,
+        image_size=128,
+        in_channels=1,
+        apply_denoise=True,
+        augment=False,
+    )
+    assert scan_chw.shape == (1, 128, 128)
+    assert mask_hw.shape == (128, 128)
+    assert set(mask_hw.flatten().tolist()).issubset({0, 1})
+    assert abs(float(scan_chw.mean())) < 1e-4
+
+
+def test_medical_unet_and_loss_when_torch_installed() -> None:
+    torch = pytest.importorskip("torch")
+    from src.model import DiceCrossEntropyLoss, MedicalUNet
+
+    model = MedicalUNet(in_channels=1, out_classes=2, base_features=8)
+    criterion = DiceCrossEntropyLoss()
+
+    scans = torch.randn(2, 1, 64, 64)
+    masks = torch.randint(0, 2, (2, 64, 64))
+    logits = model(scans)
+    assert logits.shape == (2, 2, 64, 64)
+
+    loss = criterion(logits, masks)
+    assert float(loss.item()) > 0.0
+
+
+def test_benchmark_summary_and_plotting(tmp_path: Path) -> None:
+    from scripts.plot_benchmarks import plot_benchmarks, save_summary_csv, summarize_runs
+
+    single_csv = tmp_path / "metrics_single_node.csv"
+    single_csv.write_text(
+        "epoch,world_size,train_loss,val_loss,val_dice,val_iou,val_pixel_acc,epoch_time_sec,throughput_img_per_sec\n"
+        "1,1,0.50,0.45,0.60,0.45,0.95,100.0,30.0\n"
+        "2,1,0.40,0.35,0.70,0.55,0.96,100.0,30.0\n",
+        encoding="utf-8",
+    )
+    ddp_csv = tmp_path / "metrics_ddp_w2.csv"
+    ddp_csv.write_text(
+        "epoch,world_size,train_loss,val_loss,val_dice,val_iou,val_pixel_acc,epoch_time_sec,throughput_img_per_sec\n"
+        "1,2,0.50,0.44,0.62,0.46,0.95,55.0,54.5\n"
+        "2,2,0.39,0.34,0.72,0.56,0.96,55.0,54.5\n",
+        encoding="utf-8",
+    )
+
+    loaded, summaries = summarize_runs([single_csv, ddp_csv])
+    assert len(summaries) == 2
+    assert summaries[0].world_size == 1
+    assert summaries[0].speedup_vs_single == pytest.approx(1.0)
+    assert summaries[1].world_size == 2
+    assert summaries[1].speedup_vs_single == pytest.approx(100.0 / 55.0)
+
+    summary_csv = tmp_path / "benchmark_summary.csv"
+    save_summary_csv(summaries, summary_csv)
+    conv_path, scale_path = plot_benchmarks(loaded, summaries, tmp_path)
+    assert summary_csv.exists()
+    assert conv_path.exists()
+    assert scale_path.exists()
+
+
+def test_streamlit_dashboard_renders_without_errors() -> None:
+    app_test = pytest.importorskip("streamlit.testing.v1")
+    dashboard_path = Path(__file__).resolve().parents[1] / "dashboard.py"
+    at = app_test.AppTest.from_file(str(dashboard_path), default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    # Navigate across all sidebar pages to verify every view renders cleanly.
+    for page_name in [
+        "Test Exports Archive",
+        "Scaling & Convergence",
+        "Tumor Mask Overlays",
+        "Dataset Slice Explorer",
+        "Topology & Launch Commands",
+    ]:
+        at.sidebar.radio[0].set_value(page_name).run()
+        assert not at.exception
+
+
+def test_preprocess_single_scan_and_system_testing_images() -> None:
+    from src.cluster_inference import (
+        SYSTEM_TEST_IMAGES_DIR,
+        load_system_testing_manifest,
+    )
+
+    manifest = load_system_testing_manifest(SYSTEM_TEST_IMAGES_DIR)
+    assert not manifest.empty
+    assert "Tumor Detected" in set(manifest["ground_truth_label"])
+    assert "No Tumor Detected" in set(manifest["ground_truth_label"])
+
+    sample_path = SYSTEM_TEST_IMAGES_DIR / str(manifest.iloc[0]["filename"])
+    scan_chw, display_u8 = preprocess_single_scan(
+        sample_path, image_size=128, in_channels=1, apply_denoise=True
+    )
+    assert scan_chw.shape == (1, 128, 128)
+    assert display_u8.shape == (128, 128)
+    assert abs(float(scan_chw.mean())) < 1e-4
+
+
+def test_cluster_inference_export_and_consensus_pipeline(tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+    from src.cluster_inference import (
+        append_export_history,
+        build_consensus_summary,
+        compute_mask_agreement,
+        load_test_exports_history,
+        render_dual_node_report,
+    )
+
+    export_dir = tmp_path / "run_001"
+    export_dir.mkdir(parents=True)
+
+    preview = np.full((128, 128), 100, dtype=np.uint8)
+    cv2.imwrite(str(export_dir / "input_preview.png"), preview)
+
+    mask0 = np.zeros((128, 128), dtype=np.uint8)
+    mask0[20:40, 20:40] = 255
+    mask1 = np.zeros((128, 128), dtype=np.uint8)
+    mask1[20:40, 20:40] = 255
+    cv2.imwrite(str(export_dir / "node0_mask.png"), mask0)
+    cv2.imwrite(str(export_dir / "node1_mask.png"), mask1)
+
+    overlay = np.zeros((256, 256, 3), dtype=np.uint8)
+    cv2.imwrite(str(export_dir / "node0_overlay.png"), overlay)
+    cv2.imwrite(str(export_dir / "node1_overlay.png"), overlay)
+
+    dice, match_pct = compute_mask_agreement(
+        export_dir / "node0_mask.png", export_dir / "node1_mask.png"
+    )
+    assert dice == pytest.approx(1.0)
+    assert match_pct == pytest.approx(100.0)
+
+    n0 = {
+        "status": "ok",
+        "classification": "Tumor Detected",
+        "confidence_pct": 91.5,
+        "tumor_pixels": 400,
+        "tumor_area_pct": 2.441,
+        "inference_time_ms": 42.1,
+    }
+    n1 = dict(n0)
+
+    consensus = build_consensus_summary(
+        run_id="run_001",
+        image_name="sample.png",
+        source_type="system_testing_images",
+        ground_truth_label="Tumor Detected",
+        node0_result=n0,
+        node1_result=n1,
+        mask_dice=dice,
+        pixel_match_pct=match_pct,
+        export_dir=export_dir,
+    )
+    assert consensus["classification_agreement"] is True
+    assert consensus["consensus_classification"] == "Tumor Detected"
+
+    report_path = export_dir / "report.png"
+    render_dual_node_report(
+        input_preview_path=export_dir / "input_preview.png",
+        node0_overlay_path=export_dir / "node0_overlay.png",
+        node1_overlay_path=export_dir / "node1_overlay.png",
+        consensus=consensus,
+        out_path=report_path,
+    )
+    assert report_path.exists()
+
+    history_csv = tmp_path / "classification_history.csv"
+    append_export_history(consensus, history_csv)
+    history_df = load_test_exports_history(tmp_path)
+    assert len(history_df) == 1
+    assert history_df.iloc[0]["run_id"] == "run_001"
+
+
+def test_classify_scan_when_torch_installed(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    import cv2
+    import numpy as np
+    from scripts.classify_scan import classify_scan
+    from src.model import MedicalUNet
+
+    ckpt_path = tmp_path / "test_ckpt.pt"
+    model = MedicalUNet(in_channels=1, out_classes=2, base_features=8)
+    torch.save(
+        {
+            "epoch": 1,
+            "val_dice": 0.5,
+            "model_state_dict": model.state_dict(),
+            "config": {
+                "data": {"image_size": 128, "in_channels": 1, "apply_denoise": True},
+                "model": {"in_channels": 1, "out_classes": 2, "base_features": 8},
+            },
+        },
+        ckpt_path,
+    )
+    sample_path = tmp_path / "sample_mri.png"
+    rng = np.random.default_rng(0)
+    cv2.imwrite(str(sample_path), rng.integers(0, 255, (128, 128, 3), dtype=np.uint8))
+
+    res, overlay_rgb, mask_u8 = classify_scan(sample_path, ckpt_path, node_name="test-node")
+    assert res["status"] == "ok"
+    assert res["classification"] in {"Tumor Detected", "No Tumor Detected"}
+    assert overlay_rgb.shape == (256, 256, 3)
+    assert mask_u8.shape == (128, 128)
