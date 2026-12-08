@@ -82,28 +82,37 @@ class MedicalUNet(nn.Module):
 
 
 class DiceCrossEntropyLoss(nn.Module):
-    """Combined Cross-Entropy and soft foreground Dice loss for tumor segmentation."""
+    """Combined foreground-weighted Cross-Entropy and batch-level soft Dice loss."""
 
     def __init__(
         self,
         ce_weight: float = 0.5,
         dice_weight: float = 0.5,
-        smooth: float = 1e-5,
+        fg_weight: float = 3.0,
+        smooth: float = 1.0,
     ) -> None:
         super().__init__()
         self.ce_weight = ce_weight
         self.dice_weight = dice_weight
+        self.fg_weight = fg_weight
         self.smooth = smooth
-        self.ce = nn.CrossEntropyLoss()
+        weight = (
+            torch.tensor([1.0, float(fg_weight)], dtype=torch.float32)
+            if fg_weight != 1.0
+            else None
+        )
+        self.ce = nn.CrossEntropyLoss(weight=weight)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if self.ce.weight is not None and self.ce.weight.device != logits.device:
+            self.ce.weight = self.ce.weight.to(logits.device)
         ce_loss = self.ce(logits, targets)
 
         probs = torch.softmax(logits, dim=1)[:, 1]
         target_fg = (targets == 1).float()
-        intersection = (probs * target_fg).sum(dim=(1, 2))
-        union = probs.sum(dim=(1, 2)) + target_fg.sum(dim=(1, 2))
+        intersection = (probs * target_fg).sum()
+        union = probs.sum() + target_fg.sum()
         dice = (2.0 * intersection + self.smooth) / (union + self.smooth)
-        dice_loss = 1.0 - dice.mean()
+        dice_loss = 1.0 - dice
 
         return self.ce_weight * ce_loss + self.dice_weight * dice_loss

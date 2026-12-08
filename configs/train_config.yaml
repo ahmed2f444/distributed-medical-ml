@@ -26,12 +26,14 @@ model:
   base_features: 16
 
 training:
-  epochs: 20
-  batch_size: 8
+  epochs: 15
+  batch_size: 16
   learning_rate: 0.001
   weight_decay: 0.0001
   dice_weight: 0.5
   ce_weight: 0.5
+  fg_weight: 3.0
+  dice_smooth: 1.0
   # Keep 0 for Gloo DDP so DataLoader does not fork Gloo's TCP sockets on Linux
   num_workers: 0
   checkpoint_dir: checkpoints

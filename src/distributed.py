@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta
 import torch
 import torch.distributed as dist
 
@@ -76,11 +77,13 @@ def setup_distributed(
             backend="none",
         )
 
+    timeout_sec = int(os.environ.get("DDP_WAIT_TIMEOUT_SEC", "1800"))
     dist.init_process_group(
         backend=backend,
         init_method="env://",
         rank=rank,
         world_size=world_size,
+        timeout=timedelta(seconds=timeout_sec),
     )
     return DistributedContext(
         distributed=True,
@@ -97,10 +100,17 @@ def cleanup_distributed(ctx: DistributedContext) -> None:
         dist.destroy_process_group()
 
 
-def reduce_mean(value: float, ctx: DistributedContext) -> float:
-    """Average a scalar metric across all participating VM ranks via Gloo All-Reduce."""
+def reduce_sum(value: float, ctx: DistributedContext) -> float:
+    """Sum a scalar metric across all participating VM ranks via Gloo All-Reduce."""
     if not ctx.distributed or not dist.is_initialized():
         return value
     tensor = torch.tensor(value, dtype=torch.float64)
     dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-    return float(tensor.item() / ctx.world_size)
+    return float(tensor.item())
+
+
+def reduce_mean(value: float, ctx: DistributedContext) -> float:
+    """Average a scalar metric across all participating VM ranks via Gloo All-Reduce."""
+    if not ctx.distributed or not dist.is_initialized():
+        return value
+    return reduce_sum(value, ctx) / ctx.world_size

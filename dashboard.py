@@ -18,12 +18,14 @@ from src.cluster_inference import (
     SYSTEM_TEST_IMAGES_DIR,
     TEST_EXPORTS_DIR,
     classify_scan_on_both_nodes,
+    get_local_ssh_public_key,
     list_running_virtualbox_vms,
     load_system_testing_manifest,
     load_test_exports_history,
     probe_cluster_nodes,
     start_cluster_vms,
     sync_cluster_inference_assets,
+    wait_for_partner_node,
 )
 from src.preprocessing import (
     discover_mri_pairs,
@@ -67,29 +69,55 @@ def get_running_vms() -> list[str] | None:
 
 @st.cache_data(ttl=10)
 def get_cached_node_statuses(
-    node0_host: str, node1_host: str, username: str
+    node0_host: str,
+    node1_host: str,
+    node0_user: str,
+    node1_user: str,
+    node1_local_vm: bool = True,
+    node1_proxy_jump: str = "",
 ) -> list[NodeStatus]:
-    nodes = _build_node_configs(node0_host, node1_host, username)
+    nodes = _build_node_configs(
+        node0_host,
+        node1_host,
+        node0_user,
+        node1_user,
+        node1_local_vm=node1_local_vm,
+        node1_proxy_jump=node1_proxy_jump,
+    )
     return probe_cluster_nodes(nodes)
 
 
 def _build_node_configs(
-    node0_host: str, node1_host: str, username: str
+    node0_host: str,
+    node1_host: str,
+    node0_user: str,
+    node1_user: str | None = None,
+    node1_local_vm: bool = True,
+    node1_proxy_jump: str = "",
 ) -> tuple[NodeConfig, NodeConfig]:
+    u0 = node0_user.strip() or DEFAULT_NODES[0].username
+    u1 = (node1_user or "").strip() or u0
+    h0 = node0_host.strip() or DEFAULT_NODES[0].host
+    h1 = node1_host.strip() or DEFAULT_NODES[1].host
     return (
         NodeConfig(
             node_id=DEFAULT_NODES[0].node_id,
             display_name=DEFAULT_NODES[0].display_name,
             vm_name=DEFAULT_NODES[0].vm_name,
-            host=node0_host.strip() or DEFAULT_NODES[0].host,
-            username=username.strip() or DEFAULT_NODES[0].username,
+            host=h0,
+            username=u0,
+            is_local_vm=True,
         ),
         NodeConfig(
             node_id=DEFAULT_NODES[1].node_id,
-            display_name=DEFAULT_NODES[1].display_name,
+            display_name=(
+                DEFAULT_NODES[1].display_name if node1_local_vm else "Node 1 (Partner Device)"
+            ),
             vm_name=DEFAULT_NODES[1].vm_name,
-            host=node1_host.strip() or DEFAULT_NODES[1].host,
-            username=username.strip() or DEFAULT_NODES[1].username,
+            host=h1,
+            username=u1,
+            is_local_vm=node1_local_vm,
+            proxy_jump=node1_proxy_jump.strip(),
         ),
     )
 
@@ -180,7 +208,7 @@ def _render_node_status_card(col, status: NodeStatus) -> None:
                 f"**{status.display_name}** (`{status.vm_name}` · `{status.host}`) — Offline"
             )
         st.caption(
-            f"VM: {'Running' if status.vm_running else ('Stopped' if status.vm_running is False else 'Unknown')} · "
+            f"Host: {'Running (Local VM)' if status.vm_running else ('Stopped (Local VM)' if status.vm_running is False else 'Remote / Partner Device')} · "
             f"SSH: {'OK' if status.ssh_reachable else 'No'} · "
             f"Env: {'OK' if status.python_ready else 'Missing'} · "
             f"Model: {'OK' if status.checkpoint_ready else 'Missing'} · "
@@ -286,14 +314,24 @@ def _render_consensus_result(consensus: dict) -> None:
         )
 
 
-def render_classifier_page(nodes: tuple[NodeConfig, NodeConfig]) -> None:
+def render_classifier_page(
+    nodes: tuple[NodeConfig, NodeConfig], cluster_mode: str = "Solo (Local 2-VM)"
+) -> None:
+    is_multi = cluster_mode.startswith("Multi-Device")
     st.subheader("Dual-Node MRI Scan Classification & Systematic Export")
     st.caption(
         "Upload an MRI scan photo (or choose one from `system testing images/`) to run MedicalUNet "
-        "inference on both VirtualBox nodes (`Node 0` & `Node 1`), verify cross-node agreement, and export results to `test exports/`."
+        "inference on both nodes (`Node 0` & `Node 1`), verify cross-node agreement, and export results to `test exports/`."
     )
 
-    statuses = get_cached_node_statuses(nodes[0].host, nodes[1].host, nodes[0].username)
+    statuses = get_cached_node_statuses(
+        nodes[0].host,
+        nodes[1].host,
+        nodes[0].username,
+        nodes[1].username,
+        node1_local_vm=not is_multi,
+        node1_proxy_jump=nodes[1].proxy_jump,
+    )
     sc1, sc2 = st.columns(2)
     _render_node_status_card(sc1, statuses[0])
     _render_node_status_card(sc2, statuses[1])
@@ -303,15 +341,34 @@ def render_classifier_page(nodes: tuple[NodeConfig, NodeConfig]) -> None:
         st.cache_data.clear()
         st.rerun()
 
-    if btn2.button("Start VMs & Sync Nodes", use_container_width=True):
-        with st.spinner("Starting stopped VirtualBox VMs and syncing inference assets..."):
+    start_label = (
+        "Start Node 0 & Wait for Partner (Multi-Device)"
+        if is_multi
+        else "Start Cluster (Solo)"
+    )
+    if btn2.button(start_label, use_container_width=True):
+        spinner_msg = (
+            f"Starting Node 0 and waiting up to 120s for Partner Node 1 ({nodes[1].host})..."
+            if is_multi
+            else "Starting stopped VirtualBox VMs (with boot-reset retry) and syncing assets..."
+        )
+        with st.spinner(spinner_msg):
             try:
                 boot_logs = start_cluster_vms(nodes, headless=True)
+                if is_multi:
+                    partner_status = wait_for_partner_node(nodes[1], timeout_sec=120)
+                    if not partner_status.ssh_reachable:
+                        raise TimeoutError(
+                            f"Partner Node 1 ({nodes[1].username}@{nodes[1].host}) did not connect within 120s."
+                        )
+                    boot_logs.append(
+                        f"Partner Node 1 ({nodes[1].host}): connected ({partner_status.hostname})"
+                    )
                 sync_logs = sync_cluster_inference_assets(nodes)
                 st.cache_data.clear()
                 for line in [*boot_logs, *sync_logs]:
                     st.write(f"- {line}")
-                st.success("Cluster VMs started and synced.")
+                st.success("Cluster ready and synced.")
             except Exception as exc:
                 st.error(f"Cluster startup/sync failed: {exc}")
 
@@ -325,6 +382,24 @@ def render_classifier_page(nodes: tuple[NodeConfig, NodeConfig]) -> None:
                 st.success("Sync complete.")
             except Exception as exc:
                 st.error(f"Sync failed: {exc}")
+
+    if is_multi:
+        with st.expander("Multi-Device Partner Connection Instructions", expanded=not statuses[1].ready_for_inference):
+            st.markdown(
+                f"1. Set **Node 1 IP (or Partner IP)** in the sidebar to your partner's reachable LAN/Tailscale IP (currently `{nodes[1].host}`) and **Node 1 SSH User** (`{nodes[1].username}`)."
+            )
+            pub_key = get_local_ssh_public_key()
+            if pub_key:
+                st.markdown("2. For Dashboard dual-node inference, partner enables SSH and authorizes your key:")
+                st.code(
+                    f"sudo apt install -y openssh-server && mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{pub_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+                    language="bash",
+                )
+            st.markdown("3. For concurrent DDP training, run `run_cluster_multi.bat` on Windows and have partner run:")
+            st.code(
+                "bash scripts/join_cluster.sh --master-addr <NODE0_LAN_IP> --epochs 15 --skip-check",
+                language="bash",
+            )
 
     st.divider()
 
@@ -510,11 +585,21 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("Cluster Status")
+    st.header("Cluster Mode & Status")
+    cluster_mode = st.radio(
+        "Cluster Mode",
+        ["Solo (Local 2-VM)", "Multi-Device (Partner Node 1)"],
+        label_visibility="collapsed",
+    )
     if running_vms is None:
         st.info("VirtualBox status unavailable on this host.")
     else:
-        for vm_name in ("Ubuntu-DDP-Node0", "Ubuntu-DDP-Node1"):
+        vms_to_show = (
+            ("Ubuntu-DDP-Node0",)
+            if cluster_mode.startswith("Multi-Device")
+            else ("Ubuntu-DDP-Node0", "Ubuntu-DDP-Node1")
+        )
+        for vm_name in vms_to_show:
             if vm_name in running_vms:
                 st.success(f"{vm_name}: Running")
             else:
@@ -525,16 +610,39 @@ with st.sidebar:
 
     with st.expander("Node SSH Settings"):
         node0_host_in = st.text_input("Node 0 IP", value=DEFAULT_NODES[0].host)
-        node1_host_in = st.text_input("Node 1 IP", value=DEFAULT_NODES[1].host)
-        ssh_user_in = st.text_input("SSH Username", value=DEFAULT_NODES[0].username)
+        node0_user_in = st.text_input("Node 0 SSH User", value=DEFAULT_NODES[0].username)
+        node1_host_in = st.text_input(
+            "Node 1 IP / Tailscale Name",
+            value="medical-node1" if cluster_mode.startswith("Multi-Device") else DEFAULT_NODES[1].host,
+        )
+        node1_user_in = st.text_input("Node 1 SSH User", value=DEFAULT_NODES[1].username)
+        jump_via_node0 = False
+        if cluster_mode.startswith("Multi-Device"):
+            jump_via_node0 = st.checkbox(
+                "Relay Node 1 SSH via Node 0 (use if Tailscale is only inside VMs)",
+                value=True,
+            )
 
     st.divider()
-    st.markdown("**Quick Actions**")
-    st.code("run_cluster.bat", language="bat")
-    st.caption("Starts both VMs, runs 2-node Gloo training, generates plots, and syncs results & checkpoint.")
+    st.markdown("**Quick Launchers**")
+    st.code("run_cluster_solo.bat", language="bat")
+    st.code("run_cluster_multi.bat", language="bat")
+    st.caption("Solo runs both local VMs; Multi-Device boots Node 0 and waits for Partner Node 1.")
 
 
-node_configs = _build_node_configs(node0_host_in, node1_host_in, ssh_user_in)
+proxy_jump_val = (
+    f"{(node0_user_in.strip() or DEFAULT_NODES[0].username)}@{(node0_host_in.strip() or DEFAULT_NODES[0].host)}"
+    if (cluster_mode.startswith("Multi-Device") and jump_via_node0)
+    else ""
+)
+node_configs = _build_node_configs(
+    node0_host_in,
+    node1_host_in,
+    node0_user_in,
+    node1_user_in,
+    node1_local_vm=not cluster_mode.startswith("Multi-Device"),
+    node1_proxy_jump=proxy_jump_val,
+)
 combined_runs, summary_df = load_run_metrics()
 dataset_index = get_dataset_index()
 
@@ -560,7 +668,7 @@ col4.metric("MRI Slices / Patients", f"{len(dataset_index):,} / {patient_count}"
 st.divider()
 
 if active_page == "MRI Scan Classifier (Both Nodes)":
-    render_classifier_page(node_configs)
+    render_classifier_page(node_configs, cluster_mode=cluster_mode)
 
 elif active_page == "Test Exports Archive":
     render_test_exports_page()
@@ -692,23 +800,29 @@ elif active_page == "Topology & Launch Commands":
     st.subheader("Cluster Launch Command Builder")
     mode = st.radio(
         "Cluster Network Mode",
-        ["Host-Only (Single Laptop Multi-VM)", "Bridged LAN (Multi-Laptop Cluster)"],
+        ["Host-Only (Single Laptop Multi-VM)", "Bridged LAN (Multi-Laptop / Partner Node 1)"],
         horizontal=True,
     )
     default_ip = "192.168.56.101" if "Host-Only" in mode else "192.168.1.101"
     col_a, col_b, col_c, col_d = st.columns(4)
     master_ip = col_a.text_input("Master IP (Node 0)", value=default_ip)
     nnodes = col_b.number_input("Total VMs (NNODES)", min_value=2, max_value=8, value=2)
-    threads = col_c.number_input("OMP_NUM_THREADS", min_value=1, max_value=8, value=2)
-    epochs_in = col_d.number_input("Epochs", min_value=1, max_value=100, value=5)
+    threads = col_c.number_input("OMP_NUM_THREADS", min_value=1, max_value=8, value=1)
+    epochs_in = col_d.number_input("Epochs", min_value=1, max_value=100, value=15)
 
-    st.markdown("**Node 0 (Master, Rank 0):**")
+    st.markdown("**Node 0 (Master, Rank 0 — Your Machine):**")
     st.code(
         f"MASTER_ADDR={master_ip} NNODES={nnodes} OMP_NUM_THREADS={threads} bash scripts/run_master.sh --epochs {epochs_in}",
         language="bash",
     )
-    st.markdown("**Node 1+ (Worker, Rank 1..N-1):**")
+    st.markdown("**Node 1+ (Worker, Rank 1..N-1 — Second VM or Partner Device):**")
     st.code(
-        f"MASTER_ADDR={master_ip} NNODES={nnodes} NODE_RANK=1 OMP_NUM_THREADS={threads} bash scripts/run_worker.sh --epochs {epochs_in}",
+        f"MASTER_ADDR={master_ip} NNODES={nnodes} NODE_RANK=1 OMP_NUM_THREADS={threads} bash scripts/join_cluster.sh --epochs {epochs_in}",
         language="bash",
     )
+    if "Bridged" in mode:
+        st.info(
+            "Partner Setup: Both devices must be on the same LAN/Wi-Fi (VirtualBox Adapter 2 set to Bridged Adapter, or native Ubuntu/WSL). "
+            "Allow TCP port `29500` + ephemeral Gloo ports on Master (`sudo ufw allow from 192.168.1.0/24 proto tcp` or disable firewall on the LAN interface). "
+            "`join_cluster.sh` auto-detects the active network interface toward `MASTER_ADDR`, verifies PyTorch/dataset, runs `scripts.check_cluster`, and starts training concurrently."
+        )

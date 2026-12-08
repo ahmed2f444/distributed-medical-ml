@@ -16,9 +16,10 @@ from src.distributed import (
     cleanup_distributed,
     configure_cpu_threads,
     reduce_mean,
+    reduce_sum,
     setup_distributed,
 )
-from src.metrics import BenchmarkLogger, compute_segmentation_metrics
+from src.metrics import BenchmarkLogger
 from src.model import DiceCrossEntropyLoss, MedicalUNet
 from src.preprocessing import discover_mri_pairs, split_by_patient
 
@@ -54,30 +55,51 @@ def evaluate(
     criterion: torch.nn.Module,
     ctx: DistributedContext,
 ) -> dict[str, float]:
+    """Evaluate loss and global dataset-level Dice/IoU/accuracy across all ranks."""
     model.eval()
     total_loss = 0.0
-    total_dice = 0.0
-    total_iou = 0.0
-    total_acc = 0.0
     batches = 0
+    total_inter = 0.0
+    total_pred_fg = 0.0
+    total_true_fg = 0.0
+    total_correct = 0.0
+    total_pixels = 0.0
 
     with torch.no_grad():
         for scans, masks in val_loader:
             logits = model(scans)
             loss = criterion(logits, masks)
-            metrics = compute_segmentation_metrics(logits, masks)
+            preds = torch.argmax(logits, dim=1)
+            pred_fg = preds == 1
+            true_fg = masks == 1
+
             total_loss += float(loss.item())
-            total_dice += metrics["dice"]
-            total_iou += metrics["iou"]
-            total_acc += metrics["pixel_acc"]
+            total_inter += float((pred_fg & true_fg).sum().item())
+            total_pred_fg += float(pred_fg.sum().item())
+            total_true_fg += float(true_fg.sum().item())
+            total_correct += float((preds == masks).sum().item())
+            total_pixels += float(masks.numel())
             batches += 1
 
-    denom = max(1, batches)
+    global_loss = reduce_sum(total_loss, ctx)
+    global_batches = max(1.0, reduce_sum(float(batches), ctx))
+    global_inter = reduce_sum(total_inter, ctx)
+    global_pred_fg = reduce_sum(total_pred_fg, ctx)
+    global_true_fg = reduce_sum(total_true_fg, ctx)
+    global_correct = reduce_sum(total_correct, ctx)
+    global_pixels = max(1.0, reduce_sum(total_pixels, ctx))
+
+    smooth = 1e-5
+    global_union = global_pred_fg + global_true_fg - global_inter
+    val_dice = (2.0 * global_inter + smooth) / (global_pred_fg + global_true_fg + smooth)
+    val_iou = (global_inter + smooth) / (global_union + smooth)
+    val_pixel_acc = global_correct / global_pixels
+
     return {
-        "val_loss": reduce_mean(total_loss / denom, ctx),
-        "val_dice": reduce_mean(total_dice / denom, ctx),
-        "val_iou": reduce_mean(total_iou / denom, ctx),
-        "val_pixel_acc": reduce_mean(total_acc / denom, ctx),
+        "val_loss": global_loss / global_batches,
+        "val_dice": val_dice,
+        "val_iou": val_iou,
+        "val_pixel_acc": val_pixel_acc,
     }
 
 
@@ -174,14 +196,20 @@ def main() -> None:
     )
     model: torch.nn.Module = DDP(base_model) if ctx.distributed else base_model
 
+    base_lr = float(train_cfg["learning_rate"])
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=float(train_cfg["learning_rate"]),
+        lr=base_lr,
         weight_decay=float(train_cfg["weight_decay"]),
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs), eta_min=base_lr * 0.05
     )
     criterion = DiceCrossEntropyLoss(
         ce_weight=float(train_cfg["ce_weight"]),
         dice_weight=float(train_cfg["dice_weight"]),
+        fg_weight=float(train_cfg.get("fg_weight", 3.0)),
+        smooth=float(train_cfg.get("dice_smooth", 1.0)),
     )
 
     logger = None
@@ -217,6 +245,7 @@ def main() -> None:
                 batches += 1
 
             epoch_time = time.perf_counter() - epoch_start
+            scheduler.step()
             avg_train_loss = reduce_mean(running_loss / max(1, batches), ctx)
             val_stats = evaluate(model, val_loader, criterion, ctx)
             throughput = len(train_dataset) / max(epoch_time, 1e-6)

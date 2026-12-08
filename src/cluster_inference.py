@@ -57,7 +57,7 @@ HISTORY_FIELDNAMES = [
 
 @dataclass(frozen=True)
 class NodeConfig:
-    """Connection and runtime settings for a VirtualBox cluster node."""
+    """Connection and runtime settings for a VirtualBox or remote partner cluster node."""
 
     node_id: str
     display_name: str
@@ -66,6 +66,15 @@ class NodeConfig:
     username: str = "ahmed"
     remote_repo: str = "~/distributed-medical-ml"
     remote_python: str = "~/ml_env/bin/python"
+    is_local_vm: bool | None = None
+    proxy_jump: str = ""
+
+
+def _is_local_vm_node(node: NodeConfig) -> bool:
+    """Determine whether a node is managed as a local VirtualBox Host-Only VM."""
+    if node.is_local_vm is not None:
+        return node.is_local_vm
+    return node.host.startswith("192.168.56.") or node.host in {"127.0.0.1", "localhost"}
 
 
 DEFAULT_NODES: tuple[NodeConfig, NodeConfig] = (
@@ -110,8 +119,8 @@ class NodeStatus:
         )
 
 
-def _ssh_base_args() -> list[str]:
-    return [
+def _ssh_base_args(node: NodeConfig | None = None) -> list[str]:
+    args = [
         "-o",
         "BatchMode=yes",
         "-o",
@@ -119,13 +128,16 @@ def _ssh_base_args() -> list[str]:
         "-o",
         "StrictHostKeyChecking=accept-new",
     ]
+    if node is not None and node.proxy_jump:
+        args.extend(["-J", node.proxy_jump])
+    return args
 
 
 def _run_ssh(
     node: NodeConfig, remote_cmd: str, timeout: int = 45
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["ssh.exe", "-n", *_ssh_base_args(), f"{node.username}@{node.host}", remote_cmd],
+        ["ssh.exe", "-n", *_ssh_base_args(node), f"{node.username}@{node.host}", remote_cmd],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -140,7 +152,7 @@ def _scp_to_node(
     proc = subprocess.run(
         [
             "scp.exe",
-            *_ssh_base_args(),
+            *_ssh_base_args(node),
             str(local_path),
             f"{node.username}@{node.host}:{remote_path}",
         ],
@@ -164,7 +176,7 @@ def _scp_from_node(
     proc = subprocess.run(
         [
             "scp.exe",
-            *_ssh_base_args(),
+            *_ssh_base_args(node),
             f"{node.username}@{node.host}:{remote_path}",
             str(local_path),
         ],
@@ -199,8 +211,13 @@ def list_running_virtualbox_vms() -> list[str] | None:
 
 def probe_node(node: NodeConfig, running_vms: list[str] | None) -> NodeStatus:
     """Check VM state, SSH connectivity, Python env, checkpoint, and classify script."""
-    vm_running = (node.vm_name in running_vms) if running_vms is not None else None
-    if vm_running is False:
+    is_local = _is_local_vm_node(node)
+    vm_running = (
+        (node.vm_name in running_vms)
+        if (is_local and running_vms is not None)
+        else None
+    )
+    if is_local and vm_running is False:
         return NodeStatus(
             node_id=node.node_id,
             display_name=node.display_name,
@@ -295,17 +312,55 @@ def wait_for_ssh_port(host: str, port: int = 22, timeout_sec: int = 90) -> bool:
     return False
 
 
+def get_local_ssh_public_key() -> str | None:
+    """Return the local Windows user's ED25519 public key if available."""
+    pub_path = Path.home() / ".ssh" / "id_ed25519.pub"
+    if pub_path.exists():
+        text = pub_path.read_text(encoding="utf-8").strip()
+        return text or None
+    return None
+
+
+def wait_for_partner_node(
+    node: NodeConfig,
+    timeout_sec: int = 120,
+    poll_interval_sec: float = 3.0,
+) -> NodeStatus:
+    """Wait until a remote partner Node 1 becomes SSH-reachable and return its live probe."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if node.proxy_jump or wait_for_ssh_port(
+            node.host, timeout_sec=min(5, max(1, int(deadline - time.monotonic())))
+        ):
+            status = probe_node(node, running_vms=None)
+            if status.ssh_reachable:
+                return status
+        time.sleep(poll_interval_sec)
+    return probe_node(node, running_vms=None)
+
+
 def start_cluster_vms(
     nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
     headless: bool = True,
+    ssh_timeout_sec: int = 75,
+    boot_retries: int = 1,
 ) -> list[str]:
-    """Start any stopped VirtualBox VMs and wait for SSH ports."""
+    """Start local VirtualBox VMs, wait for SSH, and reset-retry on NEM boot hangs."""
+    local_nodes = [n for n in nodes if _is_local_vm_node(n)]
+    remote_nodes = [n for n in nodes if not _is_local_vm_node(n)]
+    logs: list[str] = [
+        f"{n.display_name} ({n.host}): remote partner host, skipping local VirtualBox start"
+        for n in remote_nodes
+    ]
+
+    if not local_nodes:
+        return logs
+
     if not VBOXMANAGE.exists():
         raise FileNotFoundError(f"VBoxManage.exe not found at {VBOXMANAGE}")
 
     running = list_running_virtualbox_vms() or []
-    logs: list[str] = []
-    for node in nodes:
+    for node in local_nodes:
         if node.vm_name in running:
             logs.append(f"{node.vm_name}: already running")
         else:
@@ -319,10 +374,34 @@ def start_cluster_vms(
                 )
             logs.append(f"{node.vm_name}: started")
 
-    for node in nodes:
-        if not wait_for_ssh_port(node.host, timeout_sec=90):
-            raise TimeoutError(f"Timed out waiting for SSH on {node.host}:22")
-        logs.append(f"{node.vm_name} ({node.host}): SSH ready")
+    for node in local_nodes:
+        ready = False
+        attempts = max(1, 1 + boot_retries)
+        for attempt in range(1, attempts + 1):
+            if wait_for_ssh_port(node.host, timeout_sec=ssh_timeout_sec):
+                logs.append(f"{node.vm_name} ({node.host}): SSH ready (attempt {attempt}/{attempts})")
+                ready = True
+                break
+            if attempt < attempts:
+                logs.append(
+                    f"{node.vm_name} ({node.host}): SSH timed out after {ssh_timeout_sec}s; resetting VM..."
+                )
+                reset_proc = subprocess.run(
+                    [str(VBOXMANAGE), "controlvm", node.vm_name, "reset"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if reset_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to reset {node.vm_name}: "
+                        f"{reset_proc.stderr.strip() or reset_proc.stdout.strip()}"
+                    )
+                time.sleep(3.0)
+        if not ready:
+            raise TimeoutError(
+                f"Timed out waiting for SSH on {node.host}:22 after {attempts} attempt(s)"
+            )
 
     return logs
 
@@ -331,18 +410,38 @@ def sync_cluster_inference_assets(
     nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
     checkpoints_dir: Path = CHECKPOINTS_DIR,
 ) -> list[str]:
-    """Ensure both nodes have up-to-date inference code and identical model checkpoints."""
+    """Ensure both nodes have up-to-date code, tests, scripts, and identical checkpoints."""
     logs: list[str] = []
     files_to_push = [
+        (PROJECT_ROOT / "pytest.ini", "pytest.ini"),
+        (PROJECT_ROOT / "train_medical_ddp.py", "train_medical_ddp.py"),
+        (PROJECT_ROOT / "configs" / "train_config.yaml", "configs/train_config.yaml"),
+        (PROJECT_ROOT / "src" / "__init__.py", "src/__init__.py"),
         (PROJECT_ROOT / "src" / "preprocessing.py", "src/preprocessing.py"),
+        (PROJECT_ROOT / "src" / "dataset.py", "src/dataset.py"),
         (PROJECT_ROOT / "src" / "model.py", "src/model.py"),
+        (PROJECT_ROOT / "src" / "distributed.py", "src/distributed.py"),
+        (PROJECT_ROOT / "src" / "metrics.py", "src/metrics.py"),
+        (PROJECT_ROOT / "src" / "cluster_inference.py", "src/cluster_inference.py"),
+        (PROJECT_ROOT / "scripts" / "check_cluster.py", "scripts/check_cluster.py"),
         (PROJECT_ROOT / "scripts" / "classify_scan.py", "scripts/classify_scan.py"),
+        (PROJECT_ROOT / "scripts" / "plot_benchmarks.py", "scripts/plot_benchmarks.py"),
+        (PROJECT_ROOT / "scripts" / "predict_overlay.py", "scripts/predict_overlay.py"),
+        (PROJECT_ROOT / "scripts" / "run_single_node.sh", "scripts/run_single_node.sh"),
+        (PROJECT_ROOT / "scripts" / "run_master.sh", "scripts/run_master.sh"),
+        (PROJECT_ROOT / "scripts" / "run_worker.sh", "scripts/run_worker.sh"),
+        (PROJECT_ROOT / "scripts" / "join_cluster.sh", "scripts/join_cluster.sh"),
+        (PROJECT_ROOT / "scripts" / "setup_tailscale.sh", "scripts/setup_tailscale.sh"),
+        (PROJECT_ROOT / "tests" / "test_pipeline.py", "tests/test_pipeline.py"),
     ]
 
     for node in nodes:
         prep_proc = _run_ssh(
             node,
-            f"mkdir -p {node.remote_repo}/src {node.remote_repo}/scripts {node.remote_repo}/checkpoints",
+            (
+                f"mkdir -p {node.remote_repo}/configs {node.remote_repo}/src "
+                f"{node.remote_repo}/scripts {node.remote_repo}/tests {node.remote_repo}/checkpoints"
+            ),
             timeout=15,
         )
         if prep_proc.returncode != 0:
@@ -350,8 +449,14 @@ def sync_cluster_inference_assets(
                 f"Cannot reach {node.display_name} ({node.host}): {prep_proc.stderr.strip()}"
             )
         for local_file, rel_remote in files_to_push:
-            _scp_to_node(node, local_file, f"{node.remote_repo}/{rel_remote}")
-        logs.append(f"{node.display_name}: synced preprocessing, model, and classify_scan.py")
+            if local_file.exists():
+                _scp_to_node(node, local_file, f"{node.remote_repo}/{rel_remote}")
+        _run_ssh(
+            node,
+            f"sed -i 's/\\r$//' {node.remote_repo}/scripts/*.sh && chmod +x {node.remote_repo}/scripts/*.sh",
+            timeout=15,
+        )
+        logs.append(f"{node.display_name}: synced code, configs, tests, and scripts")
 
     local_ckpt = checkpoints_dir / "best_medical_unet.pt"
     statuses = probe_cluster_nodes(nodes)

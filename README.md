@@ -94,12 +94,28 @@ bash scripts/run_single_node.sh
 ### Phase 03 — Multi-VM DDP + Gloo Training
 On **VM 0 (Master, Rank 0)**:
 ```bash
-MASTER_ADDR=192.168.56.101 NNODES=2 OMP_NUM_THREADS=2 bash scripts/run_master.sh
+MASTER_ADDR=192.168.56.101 NNODES=2 OMP_NUM_THREADS=1 bash scripts/run_master.sh
 ```
 On **VM 1 (Worker, Rank 1)**:
 ```bash
-MASTER_ADDR=192.168.56.101 NNODES=2 NODE_RANK=1 OMP_NUM_THREADS=2 bash scripts/run_worker.sh
+MASTER_ADDR=192.168.56.101 NNODES=2 NODE_RANK=1 OMP_NUM_THREADS=1 bash scripts/run_worker.sh
 ```
+
+### Partner Contributor Setup (Concurrent Node 1 on a Second Device)
+Two top-level Windows launchers are provided:
+- **`run_cluster_solo.bat`** (alias `run_cluster.bat`) — **Solo Mode:** boots both local VirtualBox VMs (`Ubuntu-DDP-Node0` and `Ubuntu-DDP-Node1`) with boot-reset retry and runs 2-node DDP.
+- **`run_cluster_multi.bat`** — **Multi-Device Mode:** boots only local `Ubuntu-DDP-Node0`, detects Node 0's reachable LAN/VPN IP, opens TCP `29500`, and **waits up to 30 minutes for your partner's Node 1 to connect**.
+
+To run **Node 0** on your laptop and **Node 1** concurrently on your partner's device:
+1. **Network (without breaking Solo mode):** Keep Adapter 1 (`NAT`) and Adapter 2 (`Host-Only`, `192.168.56.101`) on `Ubuntu-DDP-Node0`, and attach **Adapter 3 (`Bridged Adapter`)** in VirtualBox on both devices' VMs (or install Tailscale inside Node 0 & Partner's Node 1). Ensure TCP port `29500` and ephemeral Gloo ports are allowed between both devices.
+2. **Partner Setup:** Clone the repo on the partner's Ubuntu/WSL/VM machine and copy `data/lgg-mri-segmentation/` (the `3,929` `.tif` pairs, excluded from Git by `.gitignore`).
+3. **Run Concurrently:**
+   - **You (Master):** Double-click `run_cluster_multi.bat` (or run `MASTER_ADDR=<YOUR_NODE0_LAN_IP> NNODES=2 OMP_NUM_THREADS=1 bash scripts/run_master.sh` inside Node 0).
+   - **Partner (Worker, Rank 1 — single command handles venv, dependencies, interface auto-detection, and training):**
+     ```bash
+     bash scripts/join_cluster.sh --master-addr <YOUR_NODE0_LAN_IP> --skip-check
+     ```
+   - In the Streamlit dashboard (`launch_dashboard.bat`), switch **Cluster Mode** in the sidebar to **Multi-Device (Partner Node 1)**, enter your partner's IP + SSH user, and click **Start Node 0 & Wait for Partner (Multi-Device)** to run dual-node inference concurrently across both devices.
 
 ### Phase 04 — Evaluation & Benchmarking
 Compare `results/metrics_single_node.csv` against `results/metrics_ddp_w2.csv` (and `w3`/`w4`):

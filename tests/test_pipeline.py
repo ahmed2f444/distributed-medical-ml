@@ -55,7 +55,7 @@ def test_medical_unet_and_loss_when_torch_installed() -> None:
     from src.model import DiceCrossEntropyLoss, MedicalUNet
 
     model = MedicalUNet(in_channels=1, out_classes=2, base_features=8)
-    criterion = DiceCrossEntropyLoss()
+    criterion = DiceCrossEntropyLoss(fg_weight=3.0, smooth=1.0)
 
     scans = torch.randn(2, 1, 64, 64)
     masks = torch.randint(0, 2, (2, 64, 64))
@@ -64,6 +64,13 @@ def test_medical_unet_and_loss_when_torch_installed() -> None:
 
     loss = criterion(logits, masks)
     assert float(loss.item()) > 0.0
+    loss.backward()
+
+    # Empty-mask batch should produce finite, bounded loss without 1e-5 instability.
+    empty_masks = torch.zeros((2, 64, 64), dtype=torch.long)
+    empty_loss = criterion(model(scans), empty_masks)
+    assert torch.isfinite(empty_loss)
+    assert float(empty_loss.item()) >= 0.0
 
 
 def test_benchmark_summary_and_plotting(tmp_path: Path) -> None:
@@ -119,11 +126,14 @@ def test_streamlit_dashboard_renders_without_errors() -> None:
 
 
 def test_preprocess_single_scan_and_system_testing_images() -> None:
+    pytest.importorskip("pandas")
     from src.cluster_inference import (
         SYSTEM_TEST_IMAGES_DIR,
         load_system_testing_manifest,
     )
 
+    if not SYSTEM_TEST_IMAGES_DIR.exists():
+        pytest.skip("`system testing images/` directory not present on this node.")
     manifest = load_system_testing_manifest(SYSTEM_TEST_IMAGES_DIR)
     assert not manifest.empty
     assert "Tumor Detected" in set(manifest["ground_truth_label"])
@@ -139,6 +149,7 @@ def test_preprocess_single_scan_and_system_testing_images() -> None:
 
 
 def test_cluster_inference_export_and_consensus_pipeline(tmp_path: Path) -> None:
+    pytest.importorskip("pandas")
     import cv2
     import numpy as np
     from src.cluster_inference import (
@@ -243,3 +254,57 @@ def test_classify_scan_when_torch_installed(tmp_path: Path) -> None:
     assert res["classification"] in {"Tumor Detected", "No Tumor Detected"}
     assert overlay_rgb.shape == (256, 256, 3)
     assert mask_u8.shape == (128, 128)
+
+
+def test_remote_partner_probe_and_boot_reset_retry(monkeypatch, tmp_path: Path) -> None:
+    pytest.importorskip("pandas")
+    import subprocess
+    from src import cluster_inference as ci
+
+    partner = ci.NodeConfig(
+        node_id="node1",
+        display_name="Node 1 (Partner)",
+        vm_name="Ubuntu-DDP-Node1",
+        host="192.168.1.102",
+        username="partner",
+    )
+
+    called_ssh = {"count": 0}
+
+    def fake_run_ssh(node, cmd, timeout=45):
+        called_ssh["count"] += 1
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="PY_OK\nCKPT_OK\nSCRIPT_OK\npartner-laptop\n", stderr=""
+        )
+
+    monkeypatch.setattr(ci, "_run_ssh", fake_run_ssh)
+    status = ci.probe_node(partner, running_vms=[])
+    assert called_ssh["count"] == 1
+    assert status.vm_running is None
+    assert status.ready_for_inference is True
+    assert status.hostname == "partner-laptop"
+
+    # Verify local VM boot reset retry invokes VBoxManage controlvm reset after SSH timeout.
+    fake_vbox = tmp_path / "VBoxManage.exe"
+    fake_vbox.write_text("", encoding="utf-8")
+    monkeypatch.setattr(ci, "VBOXMANAGE", fake_vbox)
+    monkeypatch.setattr(ci, "list_running_virtualbox_vms", lambda: [])
+    monkeypatch.setattr(ci.time, "sleep", lambda _: None)
+
+    vbox_calls: list[list[str]] = []
+
+    def fake_subproc_run(cmd, **kwargs):
+        vbox_calls.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ci.subprocess, "run", fake_subproc_run)
+    wait_results = iter([False, True])
+    monkeypatch.setattr(ci, "wait_for_ssh_port", lambda *a, **kw: next(wait_results))
+
+    local_node = ci.DEFAULT_NODES[1]
+    logs = ci.start_cluster_vms(
+        nodes=(local_node, partner), headless=True, ssh_timeout_sec=1, boot_retries=1
+    )
+    assert any("resetting VM" in line for line in logs)
+    assert any("remote partner host" in line for line in logs)
+    assert any("controlvm" in cmd and "reset" in cmd for cmd in vbox_calls)
