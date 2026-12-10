@@ -98,6 +98,9 @@ def main() -> None:
         in_channels=int(model_cfg["in_channels"]),
         out_classes=int(model_cfg["out_classes"]),
         base_features=int(model_cfg["base_features"]),
+        residual=bool(model_cfg.get("residual", False)),
+        attention=bool(model_cfg.get("attention", False)),
+        dropout=float(model_cfg.get("dropout", 0.0)),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
@@ -145,7 +148,7 @@ def main() -> None:
         pred_mask = torch.argmax(logits, dim=1).squeeze(0).numpy()
         out_file = out_dir / f"overlay_{idx:02d}_{pair.scan_path.stem}.png"
         render_overlay_figure(
-            scan_2d=scan_chw[0],
+            scan_2d=scan_chw[1] if scan_chw.shape[0] > 1 else scan_chw[0],
             gt_mask=mask_hw,
             pred_mask=pred_mask,
             title=f"{pair.scan_path.stem} | Dice={metrics['dice']:.3f} | IoU={metrics['iou']:.3f}",

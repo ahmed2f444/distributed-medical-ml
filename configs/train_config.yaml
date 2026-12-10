@@ -7,32 +7,37 @@ project:
 
 data:
   root_dir: data/lgg-mri-segmentation
-  # 1 = FLAIR channel only (matches MedicalUNet(in_channels=1)); 3 = all RGB/multimodal channels
-  in_channels: 1
-  # Resize target for CPU-friendly VM training (128 fast CPU benchmark, 256 full resolution)
-  image_size: 128
+  # 3 = Pre-contrast + FLAIR + Post-contrast MRI channels; grayscale inputs duplicate cleanly across channels
+  in_channels: 3
+  # Native 256x256 preserves small focal tumors that lose 4x area at 128x128
+  image_size: 256
   val_split: 0.2
   # Set >0 (e.g. 200) for rapid smoke tests; null uses the full dataset
   max_samples: null
-  # Stage 01 preprocessing options
-  apply_denoise: true
+  # Preserve sharp small-lesion borders instead of Gaussian smoothing
+  apply_denoise: false
   augment_train: true
 
 model:
   name: MedicalUNet
-  in_channels: 1
+  in_channels: 3
   out_classes: 2
-  # Base encoder channels (16 is lightweight for CPU VMs; 32 matches standard U-Net)
-  base_features: 16
+  # Standard 2D Attention Residual U-Net encoder channels
+  base_features: 32
+  residual: true
+  attention: true
+  dropout: 0.1
 
 training:
-  epochs: 15
+  epochs: 25
   batch_size: 16
   learning_rate: 0.001
   weight_decay: 0.0001
-  dice_weight: 0.5
-  ce_weight: 0.5
-  fg_weight: 3.0
+  dice_weight: 0.6
+  ce_weight: 0.4
+  fg_weight: 2.5
+  focal_gamma: 2.0
+  sample_dice_weight: 0.5
   dice_smooth: 1.0
   # Keep 0 for Gloo DDP so DataLoader does not fork Gloo's TCP sockets on Linux
   num_workers: 0

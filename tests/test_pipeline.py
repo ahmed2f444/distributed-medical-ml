@@ -49,6 +49,18 @@ def test_preprocess_scan_and_mask_shapes_and_normalization() -> None:
     assert set(mask_hw.flatten().tolist()).issubset({0, 1})
     assert abs(float(scan_chw.mean())) < 1e-4
 
+    aug_scan, aug_mask = preprocess_scan_and_mask(
+        scan_path=sample.scan_path,
+        mask_path=sample.mask_path,
+        image_size=256,
+        in_channels=3,
+        apply_denoise=False,
+        augment=True,
+    )
+    assert aug_scan.shape == (3, 256, 256)
+    assert aug_mask.shape == (256, 256)
+    assert set(aug_mask.flatten().tolist()).issubset({0, 1})
+
 
 def test_medical_unet_and_loss_when_torch_installed() -> None:
     torch = pytest.importorskip("torch")
@@ -71,6 +83,20 @@ def test_medical_unet_and_loss_when_torch_installed() -> None:
     empty_loss = criterion(model(scans), empty_masks)
     assert torch.isfinite(empty_loss)
     assert float(empty_loss.item()) >= 0.0
+
+    # Residual + Attention U-Net with 3 multimodal channels and Focal + Sample Dice loss.
+    attn_model = MedicalUNet(
+        in_channels=3, out_classes=2, base_features=8, residual=True, attention=True, dropout=0.1
+    )
+    focal_criterion = DiceCrossEntropyLoss(
+        fg_weight=2.5, smooth=1.0, focal_gamma=2.0, sample_dice_weight=0.5
+    )
+    rgb_scans = torch.randn(2, 3, 64, 64)
+    attn_logits = attn_model(rgb_scans)
+    assert attn_logits.shape == (2, 2, 64, 64)
+    focal_loss = focal_criterion(attn_logits, masks)
+    assert torch.isfinite(focal_loss) and float(focal_loss.item()) > 0.0
+    focal_loss.backward()
 
 
 def test_benchmark_summary_and_plotting(tmp_path: Path) -> None:

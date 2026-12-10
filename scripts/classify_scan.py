@@ -67,6 +67,9 @@ def classify_scan(
         in_channels=int(model_cfg["in_channels"]),
         out_classes=int(model_cfg["out_classes"]),
         base_features=int(model_cfg["base_features"]),
+        residual=bool(model_cfg.get("residual", False)),
+        attention=bool(model_cfg.get("attention", False)),
+        dropout=float(model_cfg.get("dropout", 0.0)),
     )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()

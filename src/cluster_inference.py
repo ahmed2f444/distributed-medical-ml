@@ -437,13 +437,14 @@ def sync_cluster_inference_assets(
     ]
 
     for node in nodes:
+        ssh_timeout = 30 if node.proxy_jump else 15
         prep_proc = _run_ssh(
             node,
             (
                 f"mkdir -p {node.remote_repo}/configs {node.remote_repo}/src "
                 f"{node.remote_repo}/scripts {node.remote_repo}/tests {node.remote_repo}/checkpoints"
             ),
-            timeout=15,
+            timeout=ssh_timeout,
         )
         if prep_proc.returncode != 0:
             raise RuntimeError(
@@ -451,11 +452,16 @@ def sync_cluster_inference_assets(
             )
         for local_file, rel_remote in files_to_push:
             if local_file.exists():
-                _scp_to_node(node, local_file, f"{node.remote_repo}/{rel_remote}")
+                _scp_to_node(
+                    node,
+                    local_file,
+                    f"{node.remote_repo}/{rel_remote}",
+                    timeout=90 if node.proxy_jump else 60,
+                )
         _run_ssh(
             node,
             f"sed -i 's/\\r$//' {node.remote_repo}/scripts/*.sh && chmod +x {node.remote_repo}/scripts/*.sh",
-            timeout=15,
+            timeout=ssh_timeout,
         )
         logs.append(f"{node.display_name}: synced code, configs, tests, and scripts")
 
@@ -487,7 +493,7 @@ def sync_cluster_inference_assets(
             node,
             local_ckpt,
             f"{node.remote_repo}/checkpoints/best_medical_unet.pt",
-            timeout=120,
+            timeout=180 if node.proxy_jump else 120,
         )
         logs.append(f"{node.display_name}: synced checkpoint best_medical_unet.pt")
 

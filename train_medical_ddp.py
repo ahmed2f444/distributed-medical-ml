@@ -41,6 +41,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image-size", type=int, default=None, help="Override image size.")
     parser.add_argument("--max-samples", type=int, default=None, help="Cap dataset size.")
     parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
+    parser.add_argument(
+        "--device",
+        type=str,
+        choices=["auto", "cpu", "cuda"],
+        default="auto",
+        help="Execution device for single-node training (distributed Gloo uses CPU).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Optional checkpoint path to resume weights and epoch counter from.",
+    )
+    parser.add_argument(
+        "--metrics-tag",
+        type=str,
+        default=None,
+        help="Optional filename tag override for results/metrics_<tag>.csv.",
+    )
     return parser.parse_args()
 
 
@@ -54,8 +73,9 @@ def evaluate(
     val_loader: DataLoader,
     criterion: torch.nn.Module,
     ctx: DistributedContext,
+    device: torch.device,
 ) -> dict[str, float]:
-    """Evaluate loss and global dataset-level Dice/IoU/accuracy across all ranks."""
+    """Evaluate loss and global dataset-level Dice/IoU/accuracy/slice metrics across all ranks."""
     model.eval()
     total_loss = 0.0
     batches = 0
@@ -64,11 +84,18 @@ def evaluate(
     total_true_fg = 0.0
     total_correct = 0.0
     total_pixels = 0.0
+    tp_slices = 0.0
+    fp_slices = 0.0
+    tn_slices = 0.0
+    fn_slices = 0.0
 
     with torch.no_grad():
         for scans, masks in val_loader:
-            logits = model(scans)
-            loss = criterion(logits, masks)
+            scans = scans.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
+            with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                logits = model(scans)
+                loss = criterion(logits, masks)
             preds = torch.argmax(logits, dim=1)
             pred_fg = preds == 1
             true_fg = masks == 1
@@ -79,6 +106,13 @@ def evaluate(
             total_true_fg += float(true_fg.sum().item())
             total_correct += float((preds == masks).sum().item())
             total_pixels += float(masks.numel())
+
+            pred_has_tumor = pred_fg.sum(dim=(1, 2)) >= 15
+            true_has_tumor = true_fg.sum(dim=(1, 2)) > 0
+            tp_slices += float((pred_has_tumor & true_has_tumor).sum().item())
+            fp_slices += float((pred_has_tumor & ~true_has_tumor).sum().item())
+            tn_slices += float((~pred_has_tumor & ~true_has_tumor).sum().item())
+            fn_slices += float((~pred_has_tumor & true_has_tumor).sum().item())
             batches += 1
 
     global_loss = reduce_sum(total_loss, ctx)
@@ -88,18 +122,26 @@ def evaluate(
     global_true_fg = reduce_sum(total_true_fg, ctx)
     global_correct = reduce_sum(total_correct, ctx)
     global_pixels = max(1.0, reduce_sum(total_pixels, ctx))
+    g_tp = reduce_sum(tp_slices, ctx)
+    g_fp = reduce_sum(fp_slices, ctx)
+    g_tn = reduce_sum(tn_slices, ctx)
+    g_fn = reduce_sum(fn_slices, ctx)
 
     smooth = 1e-5
     global_union = global_pred_fg + global_true_fg - global_inter
     val_dice = (2.0 * global_inter + smooth) / (global_pred_fg + global_true_fg + smooth)
     val_iou = (global_inter + smooth) / (global_union + smooth)
     val_pixel_acc = global_correct / global_pixels
+    slice_total = max(1.0, g_tp + g_fp + g_tn + g_fn)
 
     return {
         "val_loss": global_loss / global_batches,
         "val_dice": val_dice,
         "val_iou": val_iou,
         "val_pixel_acc": val_pixel_acc,
+        "slice_acc": (g_tp + g_tn) / slice_total,
+        "slice_sens": g_tp / max(1.0, g_tp + g_fn),
+        "slice_spec": g_tn / max(1.0, g_tn + g_fp),
     }
 
 
@@ -174,12 +216,29 @@ def main() -> None:
         if args.num_workers is not None
         else int(train_cfg.get("num_workers", 0))
     )
+    if ctx.distributed:
+        device = torch.device("cpu")
+    elif args.device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested via --device cuda, but no CUDA GPU is available.")
+        device = torch.device("cuda")
+    elif args.device == "cpu":
+        device = torch.device("cpu")
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    loader_extra = (
+        {"pin_memory": True, "persistent_workers": (num_workers > 0)}
+        if device.type == "cuda"
+        else {}
+    )
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
         sampler=train_sampler,
         shuffle=(train_sampler is None),
         num_workers=num_workers,
+        **loader_extra,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -187,13 +246,17 @@ def main() -> None:
         sampler=val_sampler,
         shuffle=False,
         num_workers=num_workers,
+        **loader_extra,
     )
 
     base_model = MedicalUNet(
         in_channels=int(model_cfg["in_channels"]),
         out_classes=int(model_cfg["out_classes"]),
         base_features=int(model_cfg["base_features"]),
-    )
+        residual=bool(model_cfg.get("residual", False)),
+        attention=bool(model_cfg.get("attention", False)),
+        dropout=float(model_cfg.get("dropout", 0.0)),
+    ).to(device)
     model: torch.nn.Module = DDP(base_model) if ctx.distributed else base_model
 
     base_lr = float(train_cfg["learning_rate"])
@@ -210,23 +273,40 @@ def main() -> None:
         dice_weight=float(train_cfg["dice_weight"]),
         fg_weight=float(train_cfg.get("fg_weight", 3.0)),
         smooth=float(train_cfg.get("dice_smooth", 1.0)),
-    )
+        focal_gamma=float(train_cfg.get("focal_gamma", 0.0)),
+        sample_dice_weight=float(train_cfg.get("sample_dice_weight", 0.0)),
+    ).to(device)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+
+    start_epoch = 1
+    best_dice = -1.0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        base_model.load_state_dict(ckpt["model_state_dict"])
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        best_dice = float(ckpt.get("val_dice", -1.0))
+        for _ in range(start_epoch - 1):
+            scheduler.step()
 
     logger = None
     ckpt_dir = Path(train_cfg["checkpoint_dir"])
     if ctx.rank == 0:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        run_tag = f"ddp_w{ctx.world_size}" if ctx.distributed else "single_node"
+        default_tag = (
+            f"ddp_w{ctx.world_size}"
+            if ctx.distributed
+            else ("cuda_single" if device.type == "cuda" else "single_node")
+        )
+        run_tag = args.metrics_tag or default_tag
         logger = BenchmarkLogger(Path(train_cfg["results_dir"]) / f"metrics_{run_tag}.csv")
         print(
-            f"[Master Rank 0] Starting training | mode={run_tag} | backend={ctx.backend} | "
-            f"threads={threads} | train_slices={len(train_dataset)} | val_slices={len(val_dataset)} | "
-            f"img_size={image_size}"
+            f"[Master Rank 0] Starting training | mode={run_tag} | device={device.type} | "
+            f"backend={ctx.backend} | threads={threads} | train_slices={len(train_dataset)} | "
+            f"val_slices={len(val_dataset)} | img_size={image_size} | ch={data_cfg['in_channels']}"
         )
 
-    best_dice = -1.0
     try:
-        for epoch in range(1, epochs + 1):
+        for epoch in range(start_epoch, epochs + 1):
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
 
@@ -236,18 +316,24 @@ def main() -> None:
             batches = 0
 
             for scans, masks in train_loader:
+                scans = scans.to(device, non_blocking=True)
+                masks = masks.to(device, non_blocking=True)
                 optimizer.zero_grad()
-                outputs = model(scans)
-                loss = criterion(outputs, masks)
-                loss.backward()
-                optimizer.step()
+                with torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+                    outputs = model(scans)
+                    loss = criterion(outputs, masks)
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
                 running_loss += float(loss.item())
                 batches += 1
 
             epoch_time = time.perf_counter() - epoch_start
             scheduler.step()
             avg_train_loss = reduce_mean(running_loss / max(1, batches), ctx)
-            val_stats = evaluate(model, val_loader, criterion, ctx)
+            val_stats = evaluate(model, val_loader, criterion, ctx, device)
             throughput = len(train_dataset) / max(epoch_time, 1e-6)
 
             if ctx.rank == 0 and logger is not None:
@@ -267,8 +353,9 @@ def main() -> None:
                 print(
                     f"Epoch {epoch:02d}/{epochs:02d} | "
                     f"train_loss={avg_train_loss:.4f} | val_loss={val_stats['val_loss']:.4f} | "
-                    f"val_dice={val_stats['val_dice']:.4f} | time={epoch_time:.2f}s | "
-                    f"throughput={throughput:.2f} img/s"
+                    f"val_dice={val_stats['val_dice']:.4f} | slice_acc={val_stats['slice_acc']:.3f} "
+                    f"(sens={val_stats['slice_sens']:.3f}, spec={val_stats['slice_spec']:.3f}) | "
+                    f"time={epoch_time:.2f}s | throughput={throughput:.2f} img/s"
                 )
                 if val_stats["val_dice"] > best_dice:
                     best_dice = val_stats["val_dice"]

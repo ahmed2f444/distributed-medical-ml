@@ -137,7 +137,7 @@ def preprocess_single_scan(
         scan, image_size=image_size, apply_denoise=apply_denoise
     )
 
-    display_src = scan[:, :, 0] if scan.shape[2] == 1 else cv2.cvtColor(scan, cv2.COLOR_RGB2GRAY)
+    display_src = scan[:, :, 0] if scan.shape[2] == 1 else scan[:, :, 1]
     display_f = display_src.astype(np.float32)
     display_u8 = np.clip(
         (display_f - display_f.min()) / (display_f.max() - display_f.min() + 1e-6) * 255.0,
@@ -195,11 +195,38 @@ def preprocess_scan_and_mask(
         if k > 0:
             scan = np.ascontiguousarray(np.rot90(scan, k=k, axes=(0, 1)))
             mask = np.ascontiguousarray(np.rot90(mask, k=k, axes=(0, 1)))
-        # Mild contrast jitter
-        alpha = gen.uniform(0.9, 1.1)
-        scan = scan.astype(np.float32) * alpha
+        if gen.random() < 0.5:
+            h, w = scan.shape[:2]
+            angle = gen.uniform(-12.0, 12.0)
+            scale = gen.uniform(0.90, 1.10)
+            tx = gen.uniform(-0.06 * w, 0.06 * w)
+            ty = gen.uniform(-0.06 * h, 0.06 * h)
+            mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, scale)
+            mat[0, 2] += tx
+            mat[1, 2] += ty
+            warped_scan = cv2.warpAffine(
+                scan, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+            )
+            if warped_scan.ndim == 2:
+                warped_scan = warped_scan[:, :, np.newaxis]
+            scan = warped_scan
+            mask = cv2.warpAffine(
+                mask, mat, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+            )
+        # Non-linear gamma jitter (survives per-slice Z-score normalization unlike scalar gain)
+        scan_f = scan.astype(np.float32)
+        max_val = float(scan_f.max())
+        if max_val > 0.0 and gen.random() < 0.5:
+            gamma = gen.uniform(0.85, 1.18)
+            scan_f = np.power(np.clip(scan_f / max_val, 0.0, 1.0), gamma) * max_val
+        scan_norm = zscore_normalize(scan_f)
+        if gen.random() < 0.35:
+            np_rng = np.random.default_rng(gen.randint(0, 2**31 - 1))
+            noise = np_rng.normal(0.0, 0.04, size=scan_norm.shape).astype(np.float32)
+            scan_norm = scan_norm + noise
+    else:
+        scan_norm = zscore_normalize(scan)
 
-    scan_norm = zscore_normalize(scan)
     scan_chw = np.transpose(scan_norm, (2, 0, 1)).astype(np.float32)
     mask_hw = (mask > 0).astype(np.int64)
     return scan_chw, mask_hw
