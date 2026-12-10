@@ -120,11 +120,12 @@ class NodeStatus:
 
 
 def _ssh_base_args(node: NodeConfig | None = None) -> list[str]:
+    connect_timeout = "20" if (node is not None and node.proxy_jump) else "5"
     args = [
         "-o",
         "BatchMode=yes",
         "-o",
-        "ConnectTimeout=5",
+        f"ConnectTimeout={connect_timeout}",
         "-o",
         "StrictHostKeyChecking=accept-new",
     ]
@@ -239,7 +240,7 @@ def probe_node(node: NodeConfig, running_vms: list[str] | None) -> NodeStatus:
         "hostname"
     )
     try:
-        proc = _run_ssh(node, probe_script, timeout=8)
+        proc = _run_ssh(node, probe_script, timeout=25 if node.proxy_jump else 8)
     except Exception as exc:
         return NodeStatus(
             node_id=node.node_id,
@@ -342,7 +343,7 @@ def wait_for_partner_node(
 def start_cluster_vms(
     nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
     headless: bool = True,
-    ssh_timeout_sec: int = 75,
+    ssh_timeout_sec: int = 120,
     boot_retries: int = 1,
 ) -> list[str]:
     """Start local VirtualBox VMs, wait for SSH, and reset-retry on NEM boot hangs."""
