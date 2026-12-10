@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import html
 import json
+import os
 from pathlib import Path
+import threading
 
 import altair as alt
 import cv2
@@ -103,14 +105,35 @@ st.markdown(
     }
 
     .block-container {
-        padding-top: 1.3rem;
+        padding-top: 0.85rem;
         padding-bottom: 2.5rem;
         max-width: 1420px;
+    }
+
+    /* Remove Streamlit's mismatched top white/gray bar while keeping sidebar toggle */
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+        border-bottom: none !important;
+        height: 2.4rem !important;
+    }
+    [data-testid="stDecoration"],
+    [data-testid="stAppDeployButton"] {
+        display: none !important;
+    }
+    [data-testid="stToolbar"] {
+        opacity: 0.55;
+        transition: opacity 0.2s ease;
+    }
+    [data-testid="stToolbar"]:hover {
+        opacity: 1;
     }
 
     section[data-testid="stSidebar"] {
         background: linear-gradient(180deg, #090D1C 0%, #070A14 100%);
         border-right: 1px solid var(--vol-border);
+    }
+    section[data-testid="stSidebar"] > div:first-child {
+        padding-top: 1.1rem;
     }
 
     /* Volumetric Top Header */
@@ -207,10 +230,11 @@ st.markdown(
     }
     .gauge-val {
         font-family: 'JetBrains Mono', monospace;
-        font-size: 1.22rem;
+        font-size: 1.12rem;
         font-weight: 700;
         color: #FFFFFF;
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
         line-height: 1.2;
         margin-top: 0.12rem;
     }
@@ -455,6 +479,81 @@ st.markdown(
         background: var(--vol-glass);
         border: 1px solid var(--vol-border);
         border-radius: 12px;
+    }
+
+    /* Transform native st.radio bullet circles into sleek modern pills */
+    [data-testid="stRadio"] div[role="radiogroup"] {
+        gap: 0.36rem;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label {
+        margin: 0 !important;
+        padding: 0.46rem 0.78rem !important;
+        border-radius: 10px !important;
+        border: 1px solid rgba(148, 163, 184, 0.16) !important;
+        background: rgba(15, 23, 42, 0.55) !important;
+        cursor: pointer !important;
+        transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease, transform 0.15s ease !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    section[data-testid="stSidebar"] [data-testid="stRadio"],
+    section[data-testid="stSidebar"] [data-testid="stRadio"] > div,
+    section[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] {
+        align-items: stretch !important;
+        width: 100% !important;
+    }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label {
+        width: 100% !important;
+        box-sizing: border-box !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"][aria-orientation="horizontal"] {
+        gap: 0.5rem !important;
+        flex-wrap: wrap !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"][aria-orientation="horizontal"] > label {
+        border-radius: 999px !important;
+        padding: 0.42rem 0.95rem !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label div:not(:has(p)) {
+        display: none !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: rgba(148, 163, 184, 0.35);
+        margin-right: 0.55rem;
+        flex-shrink: 0;
+        transition: background 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label:hover {
+        border-color: rgba(56, 189, 248, 0.48) !important;
+        background: rgba(21, 32, 60, 0.8) !important;
+        transform: translateX(2px);
+    }
+    [data-testid="stRadio"] div[role="radiogroup"][aria-orientation="horizontal"] > label:hover {
+        transform: translateY(-1px);
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) {
+        background: linear-gradient(90deg, rgba(56, 189, 248, 0.20) 0%, rgba(129, 140, 248, 0.22) 100%) !important;
+        border-color: rgba(56, 189, 248, 0.72) !important;
+        box-shadow: 0 4px 16px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked)::before {
+        background: #38BDF8;
+        box-shadow: 0 0 8px #38BDF8;
+        transform: scale(1.15);
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label p {
+        font-size: 0.83rem !important;
+        font-weight: 500 !important;
+        color: #CBD5E1 !important;
+        margin: 0 !important;
+    }
+    [data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) p {
+        color: #FFFFFF !important;
+        font-weight: 600 !important;
     }
     hr {
         border-color: var(--vol-border);
@@ -703,6 +802,40 @@ def get_running_vms() -> list[str] | None:
     return list_running_virtualbox_vms()
 
 
+@st.cache_resource
+def get_solo_autostart_state() -> dict[str, object]:
+    """Launch local Solo VMs + quick sync once in a non-blocking background daemon thread."""
+    state: dict[str, object] = {"status": "idle", "logs": [], "error": None}
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return state
+
+    state["status"] = "running"
+
+    def _worker() -> None:
+        try:
+            boot_logs = start_cluster_vms(
+                DEFAULT_NODES,
+                headless=True,
+                ssh_timeout_sec=65,
+                boot_retries=2,
+            )
+            sync_logs = sync_cluster_inference_assets(DEFAULT_NODES)
+            state["logs"] = [*boot_logs, *sync_logs]
+            state["status"] = "ready"
+        except Exception as exc:
+            state["error"] = str(exc)
+            state["status"] = "error"
+        finally:
+            try:
+                get_running_vms.clear()
+                get_cached_node_statuses.clear()
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True, name="solo-cluster-autostart").start()
+    return state
+
+
 @st.cache_data(ttl=10)
 def get_cached_node_statuses(
     node0_host: str,
@@ -831,11 +964,13 @@ def _render_preview_from_bytes(image_bytes: bytes, suffix: str) -> np.ndarray | 
             tmp_path.unlink(missing_ok=True)
 
 
-def _render_node_status_card(col, status: NodeStatus) -> None:
+def _render_node_status_card(col, status: NodeStatus, is_booting: bool = False) -> None:
     if status.ready_for_inference:
         state_cls, badge_text = "ready", "Ready"
     elif status.ssh_reachable:
         state_cls, badge_text = "warn", "Needs Sync"
+    elif is_booting and status.vm_running:
+        state_cls, badge_text = "warn", "Booting"
     else:
         state_cls, badge_text = "off", "Offline"
 
@@ -856,8 +991,13 @@ def _render_node_status_card(col, status: NodeStatus) -> None:
         for name, ok in caps
     )
     host_display = status.hostname or status.vm_name
+    err_msg = (
+        "VM is booting — SSH will connect automatically once Ubuntu finishes starting."
+        if (is_booting and status.vm_running and not status.ssh_reachable)
+        else status.error
+    )
     err_html = (
-        f'<div class="node-err">{html.escape(status.error)}</div>' if status.error else ""
+        f'<div class="node-err">{html.escape(err_msg)}</div>' if err_msg else ""
     )
 
     with col:
@@ -1001,9 +1141,22 @@ def _render_consensus_result(consensus: dict) -> None:
                         caption=f"{res['classification']} · {res['confidence_pct']}% confidence",
                         use_container_width=True,
                     )
+            else:
+                st.error(f"Node failed: {res.get('error', 'Unknown error')}")
+
+    # Full-width symmetric 2-column telemetry cards aligned cleanly edge-to-edge below images
+    t_n0, t_n1 = st.columns(2)
+    for t_col, title, res in [
+        (t_n0, "Node 0 (Master) Telemetry", n0),
+        (t_n1, "Node 1 (Worker) Telemetry", n1),
+    ]:
+        with t_col:
+            if res.get("status") == "ok":
+                stage_lbl = str(res.get("escalation_stage", f"res{res.get('image_size', '')}"))
                 st.markdown(
                     f"""
-                    <div class="pred-grid">
+                    <div class="sec-eyebrow" style="margin-top:0.45rem;margin-bottom:0.25rem;">{html.escape(title)}</div>
+                    <div class="pred-grid" style="margin-top:0;">
                         <div class="pred-cell">
                             <div class="pred-k">Classification</div>
                             <div class="pred-v">{html.escape(str(res['classification']))}</div>
@@ -1017,15 +1170,13 @@ def _render_consensus_result(consensus: dict) -> None:
                             <div class="pred-v">{res['tumor_pixels']} px ({res['tumor_area_pct']}%)</div>
                         </div>
                         <div class="pred-cell">
-                            <div class="pred-k">Latency / Ckpt</div>
-                            <div class="pred-v">{res['inference_time_ms']} ms · ep{res['checkpoint_epoch']}</div>
+                            <div class="pred-k">Latency / Stage</div>
+                            <div class="pred-v">{res['inference_time_ms']} ms · ep{res['checkpoint_epoch']} · {html.escape(stage_lbl)}</div>
                         </div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
-            else:
-                st.error(f"Node failed: {res.get('error', 'Unknown error')}")
 
     st.caption(f"Exported artifacts saved to `{export_dir}` and appended to `test exports/classification_history.csv`.")
 
@@ -1051,7 +1202,9 @@ def _render_consensus_result(consensus: dict) -> None:
 
 
 def render_classifier_page(
-    nodes: tuple[NodeConfig, NodeConfig], cluster_mode: str = "Solo (Local 2-VM)"
+    nodes: tuple[NodeConfig, NodeConfig],
+    cluster_mode: str = "Solo (Local 2-VM)",
+    inference_mode: str = "hybrid",
 ) -> None:
     is_multi = cluster_mode.startswith("Multi-Device")
     _render_section_header(
@@ -1068,10 +1221,19 @@ def render_classifier_page(
         node1_local_vm=not is_multi,
         node1_proxy_jump=nodes[1].proxy_jump,
     )
+    is_bg_booting = False
+    if not is_multi and not all(s.ready_for_inference for s in statuses):
+        auto_state = get_solo_autostart_state()
+        if auto_state.get("status") == "running":
+            is_bg_booting = True
+            st.info(
+                "Local Node 0 & Node 1 are booting and syncing in the background — "
+                "click **Refresh Node Probes** in ~30–60s once VMs finish starting."
+            )
     _render_mesh_link_strip(statuses, is_multi)
     sc1, sc2 = st.columns(2)
-    _render_node_status_card(sc1, statuses[0])
-    _render_node_status_card(sc2, statuses[1])
+    _render_node_status_card(sc1, statuses[0], is_booting=is_bg_booting)
+    _render_node_status_card(sc2, statuses[1], is_booting=not is_multi and is_bg_booting)
 
     btn1, btn2, btn3 = st.columns(3)
     if btn1.button("Refresh Node Probes", use_container_width=True):
@@ -1136,7 +1298,7 @@ def render_classifier_page(
                     f"sudo apt install -y openssh-server && sudo systemctl enable --now ssh && mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{pub_key}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
                     language="bash",
                 )
-            st.markdown("3. For concurrent DDP training, run `run_cluster_multi.bat` on Windows and have partner run:")
+            st.markdown("3. For concurrent DDP training across devices, run on Node 0 and Node 1:")
             st.code(
                 "bash scripts/join_cluster.sh --master-addr 100.102.161.124 --skip-check",
                 language="bash",
@@ -1156,6 +1318,20 @@ def render_classifier_page(
     selected_source_type: str = "uploaded"
 
     manifest_df = load_system_testing_manifest(SYSTEM_TEST_IMAGES_DIR)
+    active_manifest_df = manifest_df
+    if not manifest_df.empty and "folder" in manifest_df.columns:
+        folders = sorted(manifest_df["folder"].unique().tolist(), key=lambda f: (f != "root", f))
+        if len(folders) > 1:
+            folder_choice = st.radio(
+                "Test Folder",
+                ["All Folders", *folders],
+                horizontal=True,
+                key="system_test_folder_filter",
+            )
+            if folder_choice != "All Folders":
+                active_manifest_df = manifest_df[manifest_df["folder"] == folder_choice].reset_index(
+                    drop=True
+                )
 
     if input_mode == "Upload MRI Scan Photo":
         uploaded = st.file_uploader(
@@ -1167,23 +1343,24 @@ def render_classifier_page(
             selected_name = uploaded.name
             selected_source_type = "uploaded"
     else:
-        if manifest_df.empty:
+        if active_manifest_df.empty:
             st.warning(
                 f"No images found in `{SYSTEM_TEST_IMAGES_DIR}`. Run `py -m scripts.prepare_test_images` first."
             )
         else:
-            options = manifest_df["filename"].tolist()
+            options = active_manifest_df["filename"].tolist()
             chosen_file = st.selectbox(
                 f"Curated MRI Test Scans ({len(options)} available in `system testing images/`)",
                 options=options,
             )
-            row = manifest_df[manifest_df["filename"] == chosen_file].iloc[0]
+            row = active_manifest_df[active_manifest_df["filename"] == chosen_file].iloc[0]
             file_path = SYSTEM_TEST_IMAGES_DIR / str(chosen_file)
             selected_bytes = file_path.read_bytes()
             selected_name = str(chosen_file)
             selected_gt = str(row.get("ground_truth_label", "") or "")
             selected_source_type = "system_testing_images"
             st.caption(
+                f"Folder: `{row.get('folder', 'root')}` · "
                 f"Patient: `{row.get('patient_id', 'unknown')}` · "
                 f"Ground Truth: **{selected_gt or 'n/a'}** · "
                 f"GT Tumor Pixels: `{row.get('gt_tumor_pixels', 'n/a')}`"
@@ -1202,7 +1379,7 @@ def render_classifier_page(
                 "and archives the side-by-side report in `test exports/`."
             )
             if st.button("Classify on Both Nodes & Export Results", type="primary", use_container_width=True):
-                with st.spinner(f"Running distributed inference on Node 0 and Node 1 for {selected_name}..."):
+                with st.spinner(f"Running {inference_mode} inference on Node 0 and Node 1 for {selected_name}..."):
                     consensus = classify_scan_on_both_nodes(
                         scan_bytes=selected_bytes,
                         original_filename=selected_name,
@@ -1210,24 +1387,25 @@ def render_classifier_page(
                         ground_truth_label=selected_gt,
                         nodes=nodes,
                         test_exports_dir=TEST_EXPORTS_DIR,
+                        inference_mode=inference_mode,
                     )
                     st.session_state["latest_classification"] = consensus
 
-    if not manifest_df.empty:
+    if not active_manifest_df.empty:
         with st.expander("Systematic Batch Classification (`system testing images/`)"):
             st.write(
-                f"Run all **{len(manifest_df)}** curated MRI scans through both nodes sequentially and export every report to `test exports/`."
+                f"Run all **{len(active_manifest_df)}** selected MRI scans through both nodes sequentially and export every report to `test exports/`."
             )
-            if st.button("Run Batch Test on All System Testing Images", use_container_width=True):
+            if st.button("Run Batch Test on Selected Folder Images", use_container_width=True):
                 progress = st.progress(0.0)
                 batch_rows = []
-                for idx, row in manifest_df.iterrows():
+                for idx, row in active_manifest_df.iterrows():
                     fname = str(row["filename"])
                     fpath = SYSTEM_TEST_IMAGES_DIR / fname
                     gt = str(row.get("ground_truth_label", "") or "")
                     progress.progress(
-                        (idx + 1) / len(manifest_df),
-                        text=f"Classifying {fname} ({idx + 1}/{len(manifest_df)})...",
+                        (idx + 1) / len(active_manifest_df),
+                        text=f"Classifying {fname} ({idx + 1}/{len(active_manifest_df)})...",
                     )
                     res = classify_scan_on_both_nodes(
                         scan_bytes=fpath.read_bytes(),
@@ -1236,6 +1414,7 @@ def render_classifier_page(
                         ground_truth_label=gt,
                         nodes=nodes,
                         test_exports_dir=TEST_EXPORTS_DIR,
+                        inference_mode=inference_mode,
                     )
                     batch_rows.append(
                         {
@@ -1244,6 +1423,7 @@ def render_classifier_page(
                             "consensus": res["consensus_classification"],
                             "agree": res["classification_agreement"],
                             "mask_dice": res["mask_dice_between_nodes"],
+                            "stage": res["nodes"]["node0"].get("escalation_stage", ""),
                             "node0_ms": res["nodes"]["node0"].get("inference_time_ms"),
                             "node1_ms": res["nodes"]["node1"].get("inference_time_ms"),
                         }
@@ -1342,6 +1522,17 @@ with st.sidebar:
         ["Solo (Local 2-VM)", "Multi-Device (Partner Node 1)"],
         label_visibility="collapsed",
     )
+
+    if cluster_mode.startswith("Solo"):
+        auto_state = get_solo_autostart_state()
+    else:
+        auto_state = {"status": "idle", "logs": [], "error": None}
+
+    if auto_state.get("status") == "running":
+        st.caption("Auto-starting & syncing local Node 0 + Node 1 in background...")
+    elif auto_state.get("status") == "error" and auto_state.get("error"):
+        st.warning(f"Background auto-start note: {auto_state['error']}")
+
     if running_vms is None:
         st.info("VirtualBox status unavailable on this host.")
     else:
@@ -1364,7 +1555,7 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
 
-    with st.expander("Node SSH Settings"):
+    with st.expander("Node SSH Settings", expanded=cluster_mode.startswith("Multi-Device")):
         node0_host_in = st.text_input("Node 0 IP", value=DEFAULT_NODES[0].host)
         node0_user_in = st.text_input("Node 0 SSH User", value=DEFAULT_NODES[0].username)
         node1_host_in = st.text_input(
@@ -1380,9 +1571,27 @@ with st.sidebar:
             )
 
     st.divider()
-    st.markdown('<div class="sec-eyebrow">CLI Launchers</div>', unsafe_allow_html=True)
-    st.code("run_cluster_solo.bat", language="bat")
-    st.code("run_cluster_multi.bat", language="bat")
+    st.markdown('<div class="sec-eyebrow">Inference Profile</div>', unsafe_allow_html=True)
+    infer_profile_label = st.radio(
+        "Inference Speed Profile",
+        [
+            "Hybrid (128 → 256 Smart)",
+            "Fast (128×128 Light)",
+            "Precision (256×256 Full)",
+        ],
+        label_visibility="collapsed",
+        help="Hybrid runs fast 128×128 (~0.2s) and automatically escalates borderline/tiny lesions to 256×256.",
+    )
+    infer_mode_map = {
+        "Hybrid (128 → 256 Smart)": "hybrid",
+        "Fast (128×128 Light)": "fast",
+        "Precision (256×256 Full)": "precision",
+    }
+    selected_infer_mode = infer_mode_map[infer_profile_label]
+
+    st.divider()
+    st.markdown('<div class="sec-eyebrow">Dashboard Launcher</div>', unsafe_allow_html=True)
+    st.code("launch_dashboard.bat", language="bat")
 
 
 proxy_jump_val = (
@@ -1412,7 +1621,7 @@ st.markdown(
         </div>
         <div class="vol-pills">
             <span class="vol-pill">{html.escape(mode_pill)}</span>
-            <span class="vol-pill violet">MedicalUNet · 128×128 FLAIR</span>
+            <span class="vol-pill violet">{html.escape(infer_profile_label)}</span>
         </div>
     </div>
     """,
@@ -1464,7 +1673,11 @@ _render_radial_gauge_card(
 st.divider()
 
 if active_page == "MRI Scan Classifier (Both Nodes)":
-    render_classifier_page(node_configs, cluster_mode=cluster_mode)
+    render_classifier_page(
+        node_configs,
+        cluster_mode=cluster_mode,
+        inference_mode=selected_infer_mode,
+    )
 
 elif active_page == "Test Exports Archive":
     render_test_exports_page()
@@ -1477,7 +1690,7 @@ elif active_page == "Scaling & Convergence":
     )
     if summary_df.empty or combined_runs.empty:
         st.info(
-            "No benchmark CSVs found in `results/` yet. Run `run_cluster_solo.bat` or `train_medical_ddp.py` first."
+            "No benchmark CSVs found in `results/` yet. Run `train_medical_ddp.py` first."
         )
     else:
         st.dataframe(summary_df, use_container_width=True, hide_index=True)
@@ -1674,5 +1887,5 @@ elif active_page == "Topology & Launch Commands":
     if "Multi-Device" in mode:
         st.info(
             "Cross-Network Tip: Over Tailscale (`100.102.161.124`), `join_cluster.sh` automatically selects `tailscale0` on any Wi-Fi or college network. "
-            "On Windows, double-click `run_cluster_multi.bat` to boot Node 0 and wait for your partner automatically."
+            "Launch `launch_dashboard.bat` to boot local VMs automatically before switching to Multi-Device mode."
         )

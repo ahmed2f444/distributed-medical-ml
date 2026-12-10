@@ -6,12 +6,15 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import shutil
 import socket
 import subprocess
+import tarfile
 import time
 
 import cv2
@@ -142,6 +145,18 @@ def _run_ssh(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _run_ssh_stdin(
+    node: NodeConfig, remote_cmd: str, stdin_bytes: bytes, timeout: int = 60
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["ssh.exe", *_ssh_base_args(node), f"{node.username}@{node.host}", remote_cmd],
+        input=stdin_bytes,
+        capture_output=True,
         timeout=timeout,
         check=False,
     )
@@ -340,51 +355,24 @@ def wait_for_partner_node(
     return probe_node(node, running_vms=None)
 
 
-def start_cluster_vms(
-    nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
-    headless: bool = True,
-    ssh_timeout_sec: int = 120,
-    boot_retries: int = 1,
+def _wait_and_recover_local_vm(
+    node: NodeConfig,
+    headless: bool,
+    ssh_timeout_sec: int,
+    boot_retries: int,
 ) -> list[str]:
-    """Start local VirtualBox VMs, wait for SSH, and reset-retry on NEM boot hangs."""
-    local_nodes = [n for n in nodes if _is_local_vm_node(n)]
-    remote_nodes = [n for n in nodes if not _is_local_vm_node(n)]
-    logs: list[str] = [
-        f"{n.display_name} ({n.host}): remote partner host, skipping local VirtualBox start"
-        for n in remote_nodes
-    ]
-
-    if not local_nodes:
-        return logs
-
-    if not VBOXMANAGE.exists():
-        raise FileNotFoundError(f"VBoxManage.exe not found at {VBOXMANAGE}")
-
-    running = list_running_virtualbox_vms() or []
-    for node in local_nodes:
-        if node.vm_name in running:
-            logs.append(f"{node.vm_name}: already running")
-        else:
-            cmd = [str(VBOXMANAGE), "startvm", node.vm_name]
-            if headless:
-                cmd.extend(["--type", "headless"])
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to start {node.vm_name}: {proc.stderr.strip() or proc.stdout.strip()}"
-                )
-            logs.append(f"{node.vm_name}: started")
-
-    for node in local_nodes:
-        ready = False
-        attempts = max(1, 1 + boot_retries)
-        for attempt in range(1, attempts + 1):
-            if wait_for_ssh_port(node.host, timeout_sec=ssh_timeout_sec):
-                logs.append(f"{node.vm_name} ({node.host}): SSH ready (attempt {attempt}/{attempts})")
-                ready = True
-                break
-            if attempt < attempts:
-                logs.append(
+    """Wait for SSH on a single local VirtualBox VM with NEM reset / cold restart recovery."""
+    node_logs: list[str] = []
+    ready = False
+    attempts = max(1, 1 + boot_retries)
+    for attempt in range(1, attempts + 1):
+        if wait_for_ssh_port(node.host, timeout_sec=ssh_timeout_sec):
+            node_logs.append(f"{node.vm_name} ({node.host}): SSH ready (attempt {attempt}/{attempts})")
+            ready = True
+            break
+        if attempt < attempts:
+            if attempt == 1:
+                node_logs.append(
                     f"{node.vm_name} ({node.host}): SSH timed out after {ssh_timeout_sec}s; resetting VM..."
                 )
                 reset_proc = subprocess.run(
@@ -399,20 +387,122 @@ def start_cluster_vms(
                         f"{reset_proc.stderr.strip() or reset_proc.stdout.strip()}"
                     )
                 time.sleep(3.0)
-        if not ready:
-            raise TimeoutError(
-                f"Timed out waiting for SSH on {node.host}:22 after {attempts} attempt(s)"
-            )
+            else:
+                node_logs.append(
+                    f"{node.vm_name} ({node.host}): soft reset did not boot; cold-restarting VM..."
+                )
+                subprocess.run(
+                    [str(VBOXMANAGE), "controlvm", node.vm_name, "poweroff"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                time.sleep(3.0)
+                start_cmd = [str(VBOXMANAGE), "startvm", node.vm_name]
+                if headless:
+                    start_cmd.extend(["--type", "headless"])
+                start_proc = subprocess.run(start_cmd, capture_output=True, text=True, check=False)
+                if start_proc.returncode != 0:
+                    err_txt = start_proc.stderr.strip() or start_proc.stdout.strip()
+                    if "already locked by a session" not in err_txt:
+                        raise RuntimeError(f"Failed to restart {node.vm_name}: {err_txt}")
+                time.sleep(3.0)
+    if not ready:
+        raise TimeoutError(
+            f"Timed out waiting for SSH on {node.host}:22 after {attempts} attempt(s)"
+        )
+    return node_logs
+
+
+def start_cluster_vms(
+    nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
+    headless: bool = True,
+    ssh_timeout_sec: int = 65,
+    boot_retries: int = 2,
+) -> list[str]:
+    """Start local VirtualBox VMs (staggered to avoid Hyper-V NEM stalls) and wait concurrently."""
+    local_nodes = [n for n in nodes if _is_local_vm_node(n)]
+    remote_nodes = [n for n in nodes if not _is_local_vm_node(n)]
+    logs: list[str] = [
+        f"{n.display_name} ({n.host}): remote partner host, skipping local VirtualBox start"
+        for n in remote_nodes
+    ]
+
+    if not local_nodes:
+        return logs
+
+    if not VBOXMANAGE.exists():
+        raise FileNotFoundError(f"VBoxManage.exe not found at {VBOXMANAGE}")
+
+    running = list_running_virtualbox_vms() or []
+    started_count = 0
+    for node in local_nodes:
+        if node.vm_name in running:
+            logs.append(f"{node.vm_name}: already running")
+        else:
+            if started_count > 0:
+                time.sleep(3.0)
+            cmd = [str(VBOXMANAGE), "startvm", node.vm_name]
+            if headless:
+                cmd.extend(["--type", "headless"])
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                err_txt = proc.stderr.strip() or proc.stdout.strip()
+                if "already locked by a session" in err_txt or "VBOX_E_INVALID_OBJECT_STATE" in err_txt:
+                    logs.append(f"{node.vm_name}: session already active, waiting for SSH")
+                else:
+                    raise RuntimeError(f"Failed to start {node.vm_name}: {err_txt}")
+            else:
+                logs.append(f"{node.vm_name}: started")
+                started_count += 1
+
+    if len(local_nodes) == 1:
+        logs.extend(
+            _wait_and_recover_local_vm(local_nodes[0], headless, ssh_timeout_sec, boot_retries)
+        )
+    else:
+        with ThreadPoolExecutor(max_workers=len(local_nodes)) as pool:
+            for node_logs in pool.map(
+                lambda n: _wait_and_recover_local_vm(n, headless, ssh_timeout_sec, boot_retries),
+                local_nodes,
+            ):
+                logs.extend(node_logs)
 
     return logs
+
+
+def _sha256_file(path: Path) -> str:
+    """Compute hex SHA256 digest of a file without loading the full binary at once."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _build_code_tar_gz(files_to_push: list[tuple[Path, str]]) -> bytes:
+    """Bundle repository code/configs/scripts into an in-memory gzipped tarball."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for local_file, rel_remote in files_to_push:
+            if not local_file.exists():
+                continue
+            raw = local_file.read_bytes()
+            if rel_remote.endswith(".sh"):
+                raw = raw.replace(b"\r\n", b"\n")
+            info = tarfile.TarInfo(name=rel_remote)
+            info.size = len(raw)
+            info.mode = 0o755 if rel_remote.endswith(".sh") else 0o644
+            info.mtime = int(local_file.stat().st_mtime)
+            tf.addfile(info, io.BytesIO(raw))
+    return buf.getvalue()
 
 
 def sync_cluster_inference_assets(
     nodes: tuple[NodeConfig, ...] = DEFAULT_NODES,
     checkpoints_dir: Path = CHECKPOINTS_DIR,
 ) -> list[str]:
-    """Ensure both nodes have up-to-date code, tests, scripts, and identical checkpoints."""
-    logs: list[str] = []
+    """Ensure all nodes have up-to-date code and checkpoints (parallel tar + SHA256 skip)."""
     files_to_push = [
         (PROJECT_ROOT / "pytest.ini", "pytest.ini"),
         (PROJECT_ROOT / "train_medical_ddp.py", "train_medical_ddp.py"),
@@ -426,6 +516,7 @@ def sync_cluster_inference_assets(
         (PROJECT_ROOT / "src" / "cluster_inference.py", "src/cluster_inference.py"),
         (PROJECT_ROOT / "scripts" / "check_cluster.py", "scripts/check_cluster.py"),
         (PROJECT_ROOT / "scripts" / "classify_scan.py", "scripts/classify_scan.py"),
+        (PROJECT_ROOT / "scripts" / "boot_local_cluster.py", "scripts/boot_local_cluster.py"),
         (PROJECT_ROOT / "scripts" / "plot_benchmarks.py", "scripts/plot_benchmarks.py"),
         (PROJECT_ROOT / "scripts" / "predict_overlay.py", "scripts/predict_overlay.py"),
         (PROJECT_ROOT / "scripts" / "run_single_node.sh", "scripts/run_single_node.sh"),
@@ -435,41 +526,59 @@ def sync_cluster_inference_assets(
         (PROJECT_ROOT / "scripts" / "setup_tailscale.sh", "scripts/setup_tailscale.sh"),
         (PROJECT_ROOT / "tests" / "test_pipeline.py", "tests/test_pipeline.py"),
     ]
+    tar_bytes = _build_code_tar_gz(files_to_push)
+    ckpt_names = ["best_medical_unet.pt"]
+    if (checkpoints_dir / "best_medical_unet_128.pt").exists():
+        ckpt_names.append("best_medical_unet_128.pt")
+    local_shas = {
+        name: _sha256_file(checkpoints_dir / name)
+        for name in ckpt_names
+        if (checkpoints_dir / name).exists()
+    }
+    logs: list[str] = []
 
-    for node in nodes:
-        ssh_timeout = 30 if node.proxy_jump else 15
-        prep_proc = _run_ssh(
-            node,
-            (
-                f"mkdir -p {node.remote_repo}/configs {node.remote_repo}/src "
-                f"{node.remote_repo}/scripts {node.remote_repo}/tests {node.remote_repo}/checkpoints"
-            ),
-            timeout=ssh_timeout,
+    def _sync_code_and_check_ckpts(node: NodeConfig) -> tuple[str, dict[str, bool]]:
+        ssh_timeout = 45 if node.proxy_jump else 25
+        sha_checks = " && ".join(
+            f"(sha256sum {node.remote_repo}/checkpoints/{name} 2>/dev/null | awk '{{print \"{name}:\"$1}}' || echo {name}:NO_CKPT)"
+            for name in ckpt_names
         )
-        if prep_proc.returncode != 0:
-            raise RuntimeError(
-                f"Cannot reach {node.display_name} ({node.host}): {prep_proc.stderr.strip()}"
-            )
-        for local_file, rel_remote in files_to_push:
-            if local_file.exists():
-                _scp_to_node(
-                    node,
-                    local_file,
-                    f"{node.remote_repo}/{rel_remote}",
-                    timeout=90 if node.proxy_jump else 60,
-                )
-        _run_ssh(
-            node,
-            f"sed -i 's/\\r$//' {node.remote_repo}/scripts/*.sh && chmod +x {node.remote_repo}/scripts/*.sh",
-            timeout=ssh_timeout,
+        remote_cmd = (
+            f"mkdir -p {node.remote_repo}/configs {node.remote_repo}/src "
+            f"{node.remote_repo}/scripts {node.remote_repo}/tests {node.remote_repo}/checkpoints && "
+            f"tar -xzf - -C {node.remote_repo} && "
+            f"chmod +x {node.remote_repo}/scripts/*.sh && "
+            f"{sha_checks}"
         )
-        logs.append(f"{node.display_name}: synced code, configs, tests, and scripts")
+        proc = _run_ssh_stdin(node, remote_cmd, tar_bytes, timeout=ssh_timeout)
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Cannot reach {node.display_name} ({node.host}): {err_msg}")
+        remote_shas: dict[str, str] = {}
+        for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+            if ":" in line:
+                k, v = line.strip().split(":", 1)
+                remote_shas[k.strip()] = v.strip()
+        matches = {
+            name: bool(local_shas.get(name) and remote_shas.get(name) == local_shas[name])
+            for name in ckpt_names
+        }
+        return f"{node.display_name}: synced code, configs, tests, and scripts", matches
+
+    if len(nodes) == 1:
+        sync_results = [_sync_code_and_check_ckpts(nodes[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+            sync_results = list(pool.map(_sync_code_and_check_ckpts, nodes))
+
+    ckpt_matches_by_node: dict[str, dict[str, bool]] = {}
+    for node, (msg, matches) in zip(nodes, sync_results):
+        logs.append(msg)
+        ckpt_matches_by_node[node.node_id] = matches
 
     local_ckpt = checkpoints_dir / "best_medical_unet.pt"
-    statuses = probe_cluster_nodes(nodes)
-
     if not local_ckpt.exists():
-        # Pull trained weights from whichever node has them (preferring Node 0).
+        statuses = probe_cluster_nodes(nodes)
         donor = next((s for s, n in zip(statuses, nodes) if s.checkpoint_ready), None)
         if donor is not None:
             donor_node = next(n for n in nodes if n.node_id == donor.node_id)
@@ -478,24 +587,44 @@ def sync_cluster_inference_assets(
                 f"{donor_node.remote_repo}/checkpoints/best_medical_unet.pt",
                 local_ckpt,
             )
+            local_shas["best_medical_unet.pt"] = _sha256_file(local_ckpt)
+            ckpt_matches_by_node[donor_node.node_id]["best_medical_unet.pt"] = True
             logs.append(
                 f"Pulled trained checkpoint from {donor_node.display_name} to {local_ckpt.name}"
             )
         else:
             logs.append(
                 "WARNING: No trained checkpoint `checkpoints/best_medical_unet.pt` found on Windows or VMs. "
-                "Run `run_cluster.bat` first to train the model."
+                "Run `train_medical_ddp.py` first to train the model."
             )
             return logs
 
+    upload_jobs: list[tuple[NodeConfig, str]] = []
     for node in nodes:
-        _scp_to_node(
-            node,
-            local_ckpt,
-            f"{node.remote_repo}/checkpoints/best_medical_unet.pt",
-            timeout=180 if node.proxy_jump else 120,
-        )
-        logs.append(f"{node.display_name}: synced checkpoint best_medical_unet.pt")
+        for name in ckpt_names:
+            if not (checkpoints_dir / name).exists():
+                continue
+            if ckpt_matches_by_node.get(node.node_id, {}).get(name, False):
+                logs.append(f"{node.display_name}: checkpoint {name} already up to date (SHA256 match)")
+            else:
+                upload_jobs.append((node, name))
+
+    if upload_jobs:
+        def _push_one(job: tuple[NodeConfig, str]) -> str:
+            node, name = job
+            _scp_to_node(
+                node,
+                checkpoints_dir / name,
+                f"{node.remote_repo}/checkpoints/{name}",
+                timeout=180 if node.proxy_jump else 120,
+            )
+            return f"{node.display_name}: synced checkpoint {name}"
+
+        if len(upload_jobs) == 1:
+            logs.append(_push_one(upload_jobs[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=len(upload_jobs)) as pool:
+                logs.extend(pool.map(_push_one, upload_jobs))
 
     return logs
 
@@ -692,6 +821,7 @@ def _run_remote_classification(
     export_dir: Path,
     prob_threshold: float,
     min_tumor_pixels: int,
+    inference_mode: str = "hybrid",
 ) -> dict:
     """Upload scan to a single VM node, classify via SSH, and retrieve outputs."""
     rel_tmp = f"tmp_inference/{run_id}"
@@ -724,6 +854,8 @@ def _run_remote_classification(
             f"OMP_NUM_THREADS=1 {node.remote_python} -m scripts.classify_scan "
             f"--image '{rel_scan}' "
             f"--checkpoint checkpoints/best_medical_unet.pt "
+            f"--fast-checkpoint checkpoints/best_medical_unet_128.pt "
+            f"--mode '{inference_mode}' "
             f"--node-name '{node.vm_name}' "
             f"--node-role '{node.display_name}' "
             f"--prob-threshold {prob_threshold} "
@@ -778,6 +910,7 @@ def classify_scan_on_both_nodes(
     test_exports_dir: Path = TEST_EXPORTS_DIR,
     prob_threshold: float = 0.5,
     min_tumor_pixels: int = 15,
+    inference_mode: str = "hybrid",
 ) -> dict:
     """Save scan, execute classification on Node 0 & Node 1 in parallel, and export all artifacts."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
@@ -805,6 +938,7 @@ def classify_scan_on_both_nodes(
             export_dir,
             prob_threshold,
             min_tumor_pixels,
+            inference_mode,
         )
         fut1 = pool.submit(
             _run_remote_classification,
@@ -814,6 +948,7 @@ def classify_scan_on_both_nodes(
             export_dir,
             prob_threshold,
             min_tumor_pixels,
+            inference_mode,
         )
         node0_result = fut0.result()
         node1_result = fut1.result()
@@ -852,32 +987,68 @@ def classify_scan_on_both_nodes(
 
 
 def load_system_testing_manifest(images_dir: Path = SYSTEM_TEST_IMAGES_DIR) -> pd.DataFrame:
-    """Load curated test images manifest or discover files inside `system testing images/`."""
+    """Load curated test images manifest and discover scans in root and subfolders."""
     if not images_dir.exists():
         return pd.DataFrame()
-    manifest_path = images_dir / "manifest.csv"
-    if manifest_path.exists():
-        df = pd.read_csv(manifest_path)
-        if not df.empty:
-            df = df[df["filename"].apply(lambda f: (images_dir / str(f)).exists())].copy()
-            return df.reset_index(drop=True)
 
     exts = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
-    rows = []
-    for p in sorted(images_dir.iterdir()):
-        if p.is_file() and p.suffix.lower() in exts:
-            rows.append(
-                {
-                    "filename": p.name,
-                    "patient_id": "unknown",
-                    "source_tif": p.name,
-                    "ground_truth_label": "",
-                    "gt_tumor_pixels": "",
-                    "tumor_size_bucket": "",
-                    "file_format": p.suffix.lstrip("."),
-                }
-            )
-    return pd.DataFrame(rows)
+    frames: list[pd.DataFrame] = []
+    seen_rel: set[str] = set()
+
+    def _consume_manifest(manifest_path: Path, folder_label: str, rel_prefix: str) -> None:
+        if not manifest_path.exists():
+            return
+        try:
+            df = pd.read_csv(manifest_path)
+        except Exception:
+            return
+        if df.empty or "filename" not in df.columns:
+            return
+        rows = []
+        for _, row in df.iterrows():
+            raw_name = str(row["filename"]).replace("\\", "/").lstrip("/")
+            rel_name = f"{rel_prefix}/{raw_name}" if rel_prefix and "/" not in raw_name else raw_name
+            if (images_dir / rel_name).is_file() and rel_name not in seen_rel:
+                seen_rel.add(rel_name)
+                rec = dict(row)
+                rec["filename"] = rel_name
+                rec["folder"] = folder_label
+                rows.append(rec)
+        if rows:
+            frames.append(pd.DataFrame(rows))
+
+    _consume_manifest(images_dir / "manifest.csv", "root", "")
+    for sub in sorted(images_dir.iterdir()):
+        if sub.is_dir():
+            _consume_manifest(sub / "manifest.csv", sub.name, sub.name)
+
+    extra_rows = []
+    for p in sorted(images_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in exts:
+            continue
+        rel = p.relative_to(images_dir).as_posix()
+        if rel in seen_rel:
+            continue
+        seen_rel.add(rel)
+        folder = p.parent.relative_to(images_dir).as_posix() if p.parent != images_dir else "root"
+        extra_rows.append(
+            {
+                "filename": rel,
+                "folder": folder,
+                "patient_id": "unknown",
+                "source_tif": p.name,
+                "ground_truth_label": "",
+                "gt_tumor_pixels": "",
+                "tumor_size_bucket": "",
+                "file_format": p.suffix.lstrip("."),
+            }
+        )
+    if extra_rows:
+        frames.append(pd.DataFrame(extra_rows))
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
 
 
 def load_test_exports_history(test_exports_dir: Path = TEST_EXPORTS_DIR) -> pd.DataFrame:

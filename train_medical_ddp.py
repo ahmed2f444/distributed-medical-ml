@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import time
 import yaml
@@ -39,8 +40,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None, help="Override epoch count.")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch size.")
     parser.add_argument("--image-size", type=int, default=None, help="Override image size.")
+    parser.add_argument("--base-features", type=int, default=None, help="Override U-Net base channels.")
     parser.add_argument("--max-samples", type=int, default=None, help="Cap dataset size.")
     parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader workers.")
+    parser.add_argument(
+        "--cache-data",
+        action="store_true",
+        help="Preload resized images and masks in RAM to avoid repeated disk I/O.",
+    )
+    parser.add_argument(
+        "--output-ckpt",
+        type=str,
+        default=None,
+        help="Optional output checkpoint path (defaults to checkpoints/best_medical_unet.pt).",
+    )
     parser.add_argument(
         "--device",
         type=str,
@@ -167,6 +180,9 @@ def main() -> None:
     train_cfg = cfg["training"]
 
     image_size = args.image_size or int(data_cfg["image_size"])
+    base_features = args.base_features or int(model_cfg["base_features"])
+    data_cfg["image_size"] = image_size
+    model_cfg["base_features"] = base_features
     max_samples = args.max_samples if args.max_samples is not None else data_cfg.get("max_samples")
     epochs = args.epochs or int(train_cfg["epochs"])
     batch_size = args.batch_size or int(train_cfg["batch_size"])
@@ -186,6 +202,7 @@ def main() -> None:
         apply_denoise=bool(data_cfg["apply_denoise"]),
         augment=bool(data_cfg["augment_train"]),
         seed=seed + ctx.rank,
+        cache_in_memory=args.cache_data,
     )
     val_dataset = LggMriSegmentationDataset(
         val_pairs,
@@ -194,6 +211,7 @@ def main() -> None:
         apply_denoise=bool(data_cfg["apply_denoise"]),
         augment=False,
         seed=seed,
+        cache_in_memory=args.cache_data,
     )
 
     train_sampler = (
@@ -252,7 +270,7 @@ def main() -> None:
     base_model = MedicalUNet(
         in_channels=int(model_cfg["in_channels"]),
         out_classes=int(model_cfg["out_classes"]),
-        base_features=int(model_cfg["base_features"]),
+        base_features=base_features,
         residual=bool(model_cfg.get("residual", False)),
         attention=bool(model_cfg.get("attention", False)),
         dropout=float(model_cfg.get("dropout", 0.0)),
@@ -290,7 +308,9 @@ def main() -> None:
 
     logger = None
     ckpt_dir = Path(train_cfg["checkpoint_dir"])
+    out_ckpt_path = Path(args.output_ckpt) if args.output_ckpt else (ckpt_dir / "best_medical_unet.pt")
     if ctx.rank == 0:
+        out_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         default_tag = (
             f"ddp_w{ctx.world_size}"
@@ -364,6 +384,7 @@ def main() -> None:
                         if isinstance(model, DDP)
                         else model.state_dict()
                     )
+                    tmp_ckpt_path = out_ckpt_path.with_suffix(".pt.tmp")
                     torch.save(
                         {
                             "epoch": epoch,
@@ -371,8 +392,16 @@ def main() -> None:
                             "model_state_dict": state_dict,
                             "config": cfg,
                         },
-                        ckpt_dir / "best_medical_unet.pt",
+                        tmp_ckpt_path,
                     )
+                    for attempt in range(8):
+                        try:
+                            os.replace(tmp_ckpt_path, out_ckpt_path)
+                            break
+                        except OSError:
+                            if attempt == 7:
+                                raise
+                            time.sleep(0.5)
     finally:
         cleanup_distributed(ctx)
 

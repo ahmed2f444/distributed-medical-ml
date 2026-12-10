@@ -150,21 +150,14 @@ def preprocess_single_scan(
     return scan_chw, display_u8
 
 
-def preprocess_scan_and_mask(
+def load_resized_scan_and_mask(
     scan_path: str | Path,
     mask_path: str | Path,
     image_size: int = 128,
     in_channels: int = 1,
     apply_denoise: bool = True,
-    augment: bool = False,
-    rng: random.Random | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Load an MRI slice + mask, denoise, resize, augment, and Z-score normalize.
-
-    Returns:
-        scan_chw: float32 array of shape (C, H, W)
-        mask_hw: int64 array of shape (H, W) with values in {0, 1}
-    """
+    """Load, channel-extract, denoise, and resize an MRI scan/mask pair."""
     bgr = cv2.imread(str(scan_path), cv2.IMREAD_COLOR)
     if bgr is None:
         raise ValueError(f"Failed to read MRI scan: {scan_path}")
@@ -182,7 +175,16 @@ def preprocess_scan_and_mask(
         mask = cv2.resize(
             mask, (image_size, image_size), interpolation=cv2.INTER_NEAREST
         )
+    return scan, mask
 
+
+def finalize_scan_and_mask(
+    scan: np.ndarray,
+    mask: np.ndarray,
+    augment: bool = False,
+    rng: random.Random | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply optional augmentations and Z-score normalization to resized arrays."""
     if augment:
         gen = rng or random
         if gen.random() < 0.5:
@@ -213,11 +215,25 @@ def preprocess_scan_and_mask(
             mask = cv2.warpAffine(
                 mask, mat, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
             )
+        # Clean grayscale-variant augmentation (FLAIR gray or luminance gray broadcast) without breaking 3-ch sequence order
+        if scan.ndim == 3 and scan.shape[2] == 3:
+            mode_roll = gen.random()
+            if mode_roll < 0.25:
+                gray = scan[:, :, 1].astype(np.float32)
+                scan = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+            elif mode_roll < 0.50:
+                gray = (
+                    0.299 * scan[:, :, 0].astype(np.float32)
+                    + 0.587 * scan[:, :, 1].astype(np.float32)
+                    + 0.114 * scan[:, :, 2].astype(np.float32)
+                )
+                scan = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+
         # Non-linear gamma jitter (survives per-slice Z-score normalization unlike scalar gain)
         scan_f = scan.astype(np.float32)
         max_val = float(scan_f.max())
         if max_val > 0.0 and gen.random() < 0.5:
-            gamma = gen.uniform(0.85, 1.18)
+            gamma = gen.uniform(0.75, 1.30)
             scan_f = np.power(np.clip(scan_f / max_val, 0.0, 1.0), gamma) * max_val
         scan_norm = zscore_normalize(scan_f)
         if gen.random() < 0.35:
@@ -230,3 +246,28 @@ def preprocess_scan_and_mask(
     scan_chw = np.transpose(scan_norm, (2, 0, 1)).astype(np.float32)
     mask_hw = (mask > 0).astype(np.int64)
     return scan_chw, mask_hw
+
+
+def preprocess_scan_and_mask(
+    scan_path: str | Path,
+    mask_path: str | Path,
+    image_size: int = 128,
+    in_channels: int = 1,
+    apply_denoise: bool = True,
+    augment: bool = False,
+    rng: random.Random | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load an MRI slice + mask, denoise, resize, augment, and Z-score normalize.
+
+    Returns:
+        scan_chw: float32 array of shape (C, H, W)
+        mask_hw: int64 array of shape (H, W) with values in {0, 1}
+    """
+    scan, mask = load_resized_scan_and_mask(
+        scan_path=scan_path,
+        mask_path=mask_path,
+        image_size=image_size,
+        in_channels=in_channels,
+        apply_denoise=apply_denoise,
+    )
+    return finalize_scan_and_mask(scan, mask, augment=augment, rng=rng)

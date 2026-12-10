@@ -38,7 +38,7 @@ def render_prediction_overlay(display_u8: np.ndarray, pred_mask: np.ndarray) -> 
 
 
 @torch.no_grad()
-def classify_scan(
+def _run_single_checkpoint(
     image_path: Path,
     checkpoint_path: Path,
     node_name: str | None = None,
@@ -46,7 +46,7 @@ def classify_scan(
     prob_threshold: float = 0.5,
     min_tumor_pixels: int = 15,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
-    """Run MedicalUNet inference on a single MRI image and return metrics, overlay, and mask."""
+    """Run one MedicalUNet checkpoint on a single MRI slice."""
     if not image_path.exists():
         raise FileNotFoundError(f"Input MRI image not found: {image_path}")
     if not checkpoint_path.exists():
@@ -135,6 +135,69 @@ def classify_scan(
     return result, overlay_rgb, (pred_mask * 255).astype(np.uint8)
 
 
+@torch.no_grad()
+def classify_scan(
+    image_path: Path,
+    checkpoint_path: Path,
+    node_name: str | None = None,
+    node_role: str = "worker",
+    prob_threshold: float = 0.5,
+    min_tumor_pixels: int = 15,
+    mode: str = "precision",
+    fast_checkpoint_path: Path | None = None,
+) -> tuple[dict, np.ndarray, np.ndarray]:
+    """Run fast (128), precision (256), or hybrid (128->256 escalation) MRI classification."""
+    fast_ckpt = (
+        fast_checkpoint_path
+        if fast_checkpoint_path is not None
+        else checkpoint_path.with_name("best_medical_unet_128.pt")
+    )
+    normalized_mode = mode.strip().lower()
+    if normalized_mode not in {"fast", "precision", "hybrid"}:
+        raise ValueError(f"Unsupported inference mode: {mode}")
+
+    if normalized_mode == "fast" and fast_ckpt.exists():
+        res, ov, msk = _run_single_checkpoint(
+            image_path, fast_ckpt, node_name, node_role, prob_threshold, min_tumor_pixels
+        )
+        res["inference_mode"] = "fast"
+        res["escalation_stage"] = f"stage1_{res['image_size']}"
+        return res, ov, msk
+
+    if normalized_mode == "hybrid" and fast_ckpt.exists() and fast_ckpt != checkpoint_path:
+        res1, ov1, msk1 = _run_single_checkpoint(
+            image_path, fast_ckpt, node_name, node_role, prob_threshold, min_tumor_pixels
+        )
+        is_borderline = (res1["max_tumor_prob"] >= 0.05) and (
+            res1["tumor_pixels"] < 100 or res1["confidence_pct"] < 90.0
+        )
+        if not is_borderline or not checkpoint_path.exists():
+            res1["inference_mode"] = "hybrid"
+            res1["escalation_stage"] = f"stage1_{res1['image_size']}"
+            return res1, ov1, msk1
+
+        res2, ov2, msk2 = _run_single_checkpoint(
+            image_path, checkpoint_path, node_name, node_role, prob_threshold, min_tumor_pixels
+        )
+        res2["inference_mode"] = "hybrid"
+        res2["escalation_stage"] = f"stage2_{res2['image_size']}"
+        res2["fast_stage_ms"] = res1["inference_time_ms"]
+        res2["inference_time_ms"] = round(
+            float(res1["inference_time_ms"]) + float(res2["inference_time_ms"]), 2
+        )
+        res2["total_time_ms"] = round(
+            float(res1["total_time_ms"]) + float(res2["total_time_ms"]), 2
+        )
+        return res2, ov2, msk2
+
+    res, ov, msk = _run_single_checkpoint(
+        image_path, checkpoint_path, node_name, node_role, prob_threshold, min_tumor_pixels
+    )
+    res["inference_mode"] = normalized_mode
+    res["escalation_stage"] = f"stage2_{res['image_size']}"
+    return res, ov, msk
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Classify a single MRI scan on a cluster node using trained MedicalUNet."
@@ -144,7 +207,20 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint",
         type=str,
         default="checkpoints/best_medical_unet.pt",
-        help="Path to trained model checkpoint.",
+        help="Path to precision (256x256) model checkpoint.",
+    )
+    parser.add_argument(
+        "--fast-checkpoint",
+        type=str,
+        default=None,
+        help="Optional path to fast (128x128) model checkpoint for fast/hybrid modes.",
+    )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["fast", "precision", "hybrid"],
+        default="precision",
+        help="Inference profile: fast (128), precision (256), or hybrid (128->256 escalation).",
     )
     parser.add_argument("--node-name", type=str, default=None, help="Logical node identifier.")
     parser.add_argument("--node-role", type=str, default="worker", help="Node role label.")
@@ -180,6 +256,10 @@ def main() -> None:
         node_role=args.node_role,
         prob_threshold=args.prob_threshold,
         min_tumor_pixels=args.min_tumor_pixels,
+        mode=args.mode,
+        fast_checkpoint_path=(
+            Path(args.fast_checkpoint).expanduser() if args.fast_checkpoint else None
+        ),
     )
 
     out_json = Path(args.output_json)

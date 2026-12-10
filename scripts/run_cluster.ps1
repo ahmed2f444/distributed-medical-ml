@@ -17,8 +17,8 @@ param(
     [int]$OmpThreads = 1,
     [int]$Epochs = 15,
     [int]$MaxSamples = 0,
-    [int]$BootTimeoutSeconds = 75,
-    [int]$BootRetries = 1,
+    [int]$BootTimeoutSeconds = 160,
+    [int]$BootRetries = 2,
     [int]$WaitPartnerTimeoutSeconds = 1800,
     [switch]$Headless,
     [switch]$PartnerSshMode,
@@ -83,8 +83,15 @@ function Wait-ForSshWithReset {
             return
         }
         if ($attempt -lt $attempts) {
-            Write-Warning "$VmName ($Ip) SSH timed out after ${BootTimeoutSeconds}s (likely VirtualBox NEM boot hang). Resetting VM (attempt $attempt/$attempts)..."
-            & $VBoxManage controlvm $VmName reset | Out-Null
+            if ($attempt -eq 1) {
+                Write-Warning "$VmName ($Ip) SSH timed out after ${BootTimeoutSeconds}s (likely VirtualBox NEM boot hang). Resetting VM (attempt $attempt/$attempts)..."
+                & $VBoxManage controlvm $VmName reset | Out-Null
+            } else {
+                Write-Warning "$VmName ($Ip) soft reset stalled. Power-cycling VM cleanly (attempt $attempt/$attempts)..."
+                & $VBoxManage controlvm $VmName poweroff 2>$null | Out-Null
+                Start-Sleep -Seconds 3
+                Start-VmIfNeeded -VmName $VmName
+            }
             Start-Sleep -Seconds 3
         }
     }

@@ -48,10 +48,24 @@ def curate_system_testing_images(
     seed: int = 42,
     num_positive: int = 6,
     num_negative: int = 4,
+    exclude_manifest: Path | None = None,
+    prefix: str = "mri",
 ) -> list[CuratedScan]:
     """Select diverse validation MRI slices (positive + negative) and export them cleanly."""
+    excluded_patients: set[str] = set()
+    if exclude_manifest is not None and exclude_manifest.exists():
+        with exclude_manifest.open("r", encoding="utf-8", newline="") as fh:
+            for row in csv.DictReader(fh):
+                pid = str(row.get("patient_id", "")).strip()
+                if pid:
+                    excluded_patients.add(pid)
+
     pairs = discover_mri_pairs(data_dir)
     _, val_pairs = split_by_patient(pairs, val_split=val_split, seed=seed)
+    if excluded_patients:
+        remaining = [p for p in val_pairs if p.patient_id not in excluded_patients]
+        if remaining:
+            val_pairs = remaining
     stats = _inspect_validation_slices(val_pairs)
 
     positives = [item for item in stats if item[1] >= 120]
@@ -119,17 +133,17 @@ def curate_system_testing_images(
         )
 
     for idx, (pair, px, bucket) in enumerate(selected_pos, start=1):
-        out_name = f"mri_{idx:02d}_tumor_{bucket}_{pair.scan_path.stem}.png"
+        out_name = f"{prefix}_{idx:02d}_tumor_{bucket}_{pair.scan_path.stem}.png"
         _export_png(pair, out_name, "Tumor Detected", px, bucket)
 
     for idx, (pair, px, bucket) in enumerate(selected_neg, start=1):
-        out_name = f"mri_{len(selected_pos) + idx:02d}_no_tumor_{pair.scan_path.stem}.png"
+        out_name = f"{prefix}_{len(selected_pos) + idx:02d}_no_tumor_{pair.scan_path.stem}.png"
         _export_png(pair, out_name, "No Tumor Detected", px, bucket)
 
     # Also include 2 raw .tif samples (1 tumor, 1 healthy) so native TIFF upload is testable.
     if selected_pos:
         pos_pair, pos_px, pos_bucket = selected_pos[-1]
-        tif_name = f"mri_raw_tumor_{pos_pair.scan_path.stem}.tif"
+        tif_name = f"{prefix}_raw_tumor_{pos_pair.scan_path.stem}.tif"
         shutil.copy2(pos_pair.scan_path, output_dir / tif_name)
         curated.append(
             CuratedScan(
@@ -144,7 +158,7 @@ def curate_system_testing_images(
         )
     if selected_neg:
         neg_pair, neg_px, neg_bucket = selected_neg[0]
-        tif_name = f"mri_raw_no_tumor_{neg_pair.scan_path.stem}.tif"
+        tif_name = f"{prefix}_raw_no_tumor_{neg_pair.scan_path.stem}.tif"
         shutil.copy2(neg_pair.scan_path, output_dir / tif_name)
         curated.append(
             CuratedScan(
@@ -187,6 +201,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=str, default="system testing images")
     parser.add_argument("--num-positive", type=int, default=6)
     parser.add_argument("--num-negative", type=int, default=4)
+    parser.add_argument(
+        "--exclude-manifest",
+        type=str,
+        default=None,
+        help="Optional existing manifest CSV whose patient IDs should be excluded.",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=str,
+        default="mri",
+        help="Filename prefix for exported scans (e.g. 'new_mri').",
+    )
     return parser.parse_args()
 
 
@@ -197,6 +223,8 @@ def main() -> None:
         output_dir=Path(args.output_dir),
         num_positive=args.num_positive,
         num_negative=args.num_negative,
+        exclude_manifest=Path(args.exclude_manifest) if args.exclude_manifest else None,
+        prefix=args.prefix,
     )
     print(f"Exported {len(curated)} MRI test scans into '{args.output_dir}':")
     for item in curated:

@@ -164,6 +164,8 @@ def test_preprocess_single_scan_and_system_testing_images() -> None:
     assert not manifest.empty
     assert "Tumor Detected" in set(manifest["ground_truth_label"])
     assert "No Tumor Detected" in set(manifest["ground_truth_label"])
+    assert "new_scans" in set(manifest["folder"])
+    assert "root" in set(manifest["folder"])
 
     sample_path = SYSTEM_TEST_IMAGES_DIR / str(manifest.iloc[0]["filename"])
     scan_chw, display_u8 = preprocess_single_scan(
@@ -275,7 +277,9 @@ def test_classify_scan_when_torch_installed(tmp_path: Path) -> None:
     rng = np.random.default_rng(0)
     cv2.imwrite(str(sample_path), rng.integers(0, 255, (128, 128, 3), dtype=np.uint8))
 
-    res, overlay_rgb, mask_u8 = classify_scan(sample_path, ckpt_path, node_name="test-node")
+    res, overlay_rgb, mask_u8 = classify_scan(
+        sample_path, ckpt_path, node_name="test-node", mode="hybrid", fast_checkpoint_path=ckpt_path
+    )
     assert res["status"] == "ok"
     assert res["classification"] in {"Tumor Detected", "No Tumor Detected"}
     assert overlay_rgb.shape == (256, 256, 3)
@@ -334,3 +338,47 @@ def test_remote_partner_probe_and_boot_reset_retry(monkeypatch, tmp_path: Path) 
     assert any("resetting VM" in line for line in logs)
     assert any("remote partner host" in line for line in logs)
     assert any("controlvm" in cmd and "reset" in cmd for cmd in vbox_calls)
+
+    # Verify active VirtualBox session lock ("already locked by a session") does not fail startup.
+    def fake_locked_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1,
+            stdout="",
+            stderr="VBoxManage.exe: error: The machine 'Ubuntu-DDP-Node0' is already locked by a session",
+        )
+
+    monkeypatch.setattr(ci.subprocess, "run", fake_locked_run)
+    monkeypatch.setattr(ci, "wait_for_ssh_port", lambda *a, **kw: True)
+    lock_logs = ci.start_cluster_vms(nodes=(ci.DEFAULT_NODES[0],), headless=True, ssh_timeout_sec=1)
+    assert any("session already active" in line for line in lock_logs)
+
+    # Verify tar+SHA256 sync skips uploading checkpoint when remote digest matches.
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    fake_ckpt = ckpt_dir / "best_medical_unet.pt"
+    fake_ckpt.write_bytes(b"checkpoint-bytes-for-hash-test")
+    expected_sha = ci._sha256_file(fake_ckpt)
+
+    scp_uploads: list[str] = []
+    tar_calls: list[int] = []
+
+    def fake_ssh_stdin(node, cmd, stdin_bytes, timeout=60):
+        tar_calls.append(len(stdin_bytes))
+        sha_out = (
+            f"best_medical_unet.pt:{expected_sha}\nbest_medical_unet_128.pt:NO_CKPT"
+            if node.node_id == "node0"
+            else "best_medical_unet.pt:MISMATCH\nbest_medical_unet_128.pt:NO_CKPT"
+        )
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=sha_out.encode("utf-8"), stderr=b""
+        )
+
+    monkeypatch.setattr(ci, "_run_ssh_stdin", fake_ssh_stdin)
+    monkeypatch.setattr(
+        ci, "_scp_to_node", lambda node, lp, rp, timeout=60: scp_uploads.append(f"{node.node_id}:{lp.name}")
+    )
+    sync_logs = ci.sync_cluster_inference_assets(nodes=ci.DEFAULT_NODES, checkpoints_dir=ckpt_dir)
+    assert len(tar_calls) == 2 and all(size > 0 for size in tar_calls)
+    assert scp_uploads == ["node1:best_medical_unet.pt"]
+    assert any("already up to date (SHA256 match)" in line for line in sync_logs)
